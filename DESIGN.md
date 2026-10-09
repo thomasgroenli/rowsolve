@@ -1,0 +1,193 @@
+# rowsolve — design
+
+**Status: design only (2026-10-09).** Nothing is implemented. Undecided points
+are marked **Open** and collected in §9, each with a recommendation; §8 gives
+the build order.
+
+rowsolve fits a field, a tensor-product spline with channels, to residuals
+stated as gsvk programs: Gauss–Newton with Levenberg–Marquardt damping, a
+preconditioned CG solve per step, and a BPX multilevel preconditioner. It
+is a client of gsvk (the layering of 2026-10-06: volkano → gsvk → rowsolve
+→ cardiacrows):
+- **No Vulkan, no kernels, no basis math** in rowsolve. Everything that
+  touches the GPU is a gsvk primitive.
+- **The API is gsvk's own terms** (ruled 2026-10-09): spaces from knot
+  vectors, residuals as traced programs over a jet. There is no row table;
+  vkjet's `OperatorTable` rows become programs.
+- **Boundaries are the knot vector's** (ruled 2026-10-09): clamped axes are
+  padded B-splines, saturation is ghost knots. vkjet puts periodic bases on
+  every axis and clamps x on the host, so its edge coefficients wrap round
+  to the other edge; fits differ from vkjet near domain edges, and parity is
+  judged on scores.
+- vkjet keeps serving cardiacrows and vkflow until rowsolve matches it on
+  the CFD phantom and an in vivo case; cardiacrows then moves to rowsolve's
+  API.
+
+## 1. What gsvk provides
+
+| rowsolve needs | gsvk primitive |
+|---|---|
+| Spaces per level, nested | `gsvk.bspline` on `KnotVector.refine` chains; `gsvk.Space` |
+| Derivatives on the same positions | `Space.dx` (same knots, table, stride) |
+| Residuals, gradient, JᵀJv, diag(JᵀJ), loss | `gsvk.Term`, `gsvk.Fit` (`gradient`, `hvp`, `diagonal`, `loss`) |
+| CG vector updates, dots, max | `gsvk.Map` (scalars in a device tensor; fused sum / max) |
+| One CG solve as one submission | `dev.capture()`, `replay()` |
+| BPX restriction and prolongation | `gsvk.prolongation` / `projection` → `Kron.T`, `Kron` |
+| Evaluating the result | `x @ (A @ c)`, `M.dx` |
+
+**Not in gsvk yet** (§7): a per-residual loss (wrapped Doppler rows at
+τ > 0), per-sample leverage for ALM multiplier splitting, a sample subset
+per call (minibatching), fused quadrature nodes (a speed gap only).
+
+## 2. Stating a problem
+
+```python
+import gsvk, rowsolve
+from gsvk import ops
+KV = gsvk.KnotVector
+
+field = rowsolve.Field(                          # the unknown: B-splines per level
+    kvs=[KV(t), KV(x).left_pad(3).right_pad(3), KV(y).left_pad(3).right_pad(3),
+         KV(z).left_pad(3).right_pad(3)],         # the coarsest level's knots
+    order=4, levels=4, n_ch=4)                    # finest = kv.refine(levels - 1)
+
+doppler = rowsolve.Term(
+    jet=[()],                                     # E[0][c]: the value of channel c
+    program=lambda E, p, k: [k.w * (E[0][1] * p[0] + E[0][2] * p[1] + E[0][3] * p[2] - p[3])],
+    x=positions, payload=beams_and_velocity, consts={'w': 1.0})
+
+continuity = rowsolve.Term(
+    jet=[(1,), (2,), (3,)],                        # ∂/∂x, ∂/∂y, ∂/∂z
+    program=lambda E, p, k: [k.w * (E[0][1] + E[1][2] + E[2][3])],
+    x=rowsolve.cell_samples(field, k=2, seed=0), consts={'w': 0.1})
+
+result = rowsolve.solve(field, [doppler, continuity],
+                        rowsolve.GaussNewton(steps=100, cg_iters=24, precond=rowsolve.BPX()))
+u = result(x_eval)                               # (n, n_ch): x @ (A @ c)
+result.coef, result.losses, result.diagnostics
+```
+
+- **`Field`** is the unknown: one space per level, nested, and the
+  coefficient tensor `(*A.shape, n_ch)` of the finest. From coarse knot
+  vectors it builds B-splines on `kv.refine(l)`; a hand-made hierarchy
+  (`Field(spaces=[A_0, …, A_L])`) also works if each level lies in the
+  next, or a non-nested finest space (§4.2).
+- **`Term`** is a residual block, a specification not yet bound to a
+  space:
+  - `jet`: the derivatives the program reads, each a tuple of axes (`()` the
+    value, `(1,)` ∂/∂x₁, `(1, 1)` ∂²/∂x₁², `(0, 2)` a mixed derivative).
+    The program sees `E[j][c]`, derivative `j` of channel `c`, as in gsvk.
+  - `program`, `payload`, `consts`: as `gsvk.Term`. A term is weighted by
+    scaling its residuals (`k.w`), so a weight changes without a recompile.
+  - `x`: world positions `(n, ndim)`. rowsolve encodes them for each level
+    and sorts each term's samples by cell once (the adjoint's grouped
+    scatter needs that order).
+- **`cell_samples(field, k, seed)`**: `k` positions in each cell of the
+  finest level, the quadrature of a collocation term (vkjet's `k` rows). A
+  term over them weights its residuals by `1/√k`.
+
+## 3. The solve
+
+**Gauss–Newton with Levenberg–Marquardt damping**, vkjet's settled rules:
+- the step solves `(H + μ·diag(H)) δ = −g` by preconditioned CG, with
+  `H = JᵀJ` applied as `Fit.hvp` and `diag(H)` from `Fit.diagonal`;
+- μ is a relative inflation in `[1e-6, 1e3]`, starting at `1e-2`;
+- the gain ratio `ρ = (L(c) − L(c + δ)) / pred`, with `pred = ½(μ δᵀDδ −
+  gᵀδ)`; on acceptance `μ ← μ·max(1/3, 1 − (2ρ − 1)³)`, on rejection
+  `μ ← μ·ν`, `ν ← 2ν`;
+- the loss is the only metric: `Fit.loss`, summed in double-float.
+
+**One CG solve is one capture**, replayed every step:
+- all vector updates are `Map` programs with α, β and the dots in a device
+  scalar tensor, so no CG iteration reads the host;
+- the host reads only once per step: the trial loss and the predicted
+  decrease, for the accept decision.
+
+**Stopping:** a step budget; `stop_rel`, the mean predicted relative
+decrease over a window against the floor measured on the run (two gradient
+evaluations at the same point); and a cap on rejections.
+
+## 4. Preconditioners
+
+### 4.1 Jacobi and BPX
+
+- **Jacobi:** `z = r / (diag(H)(1 + μ))`.
+- **BPX** (vkjet's formula):
+
+      z = r / (d_L + f_L) + Σ_{l<L} P_l [ (P_lᵀ r) / (d_l + f_l) ],   f_l = floor·max d_l
+
+  - `P_l = gsvk.prolongation(A_l, A_L)`, a `Kron`: each level straight to the
+    finest, restriction by `P_l.T` (gathers).
+  - `d_l` is the diagonal of the same terms bound to level `l`'s space, at
+    coefficients 0 (`Fit.diagonal` on a per-level `Fit`), computed once per
+    solve. Recomputing it at the current coefficients was measured neutral
+    in vkjet (DESIGN.md: ±0.001 for +21–35% time).
+  - `floor = 1e-2` relative to each level's own maximum (vkjet's plateau
+    over 1e-2 to 3e-2).
+  - About 3.6 ms per apply at 48³×80 with 3 channels (gsvk TRANSFERS.md §4),
+    at most about 2% of a CG iteration there.
+
+### 4.2 A non-nested finest space
+
+When the finest space is not a refinement of B-splines (an I-spline, say),
+the levels are B-splines on the same knots and the top transfer composes an
+L2 projection, pruned to its band:
+
+    P_l = projection(B_L, I_L).prune(0.02) @ prolongation(B_l, B_L)
+
+In gsvk's 2D model of vkjet's fits, this needed the same PCG iterations as a
+nested B-spline problem (gsvk TRANSFERS.md §3.3).
+
+## 5. The result
+
+`result.coef` (the finest coefficients), `result.field`, `result(x)` and
+`result.dx(d)(x)` (through `x @ (A @ c)`), `result.losses` per step, and
+`result.diagnostics`: steps, accepted, μ, ρ, CG iterations, the stopping
+reason and floor, and times.
+
+## 6. Reporting
+
+A reporter of tagged lines and one progress line rewritten in place, as
+vkjet's `report.py`; a callback per step for the caller's own diagnostics.
+
+## 7. What waits for gsvk
+
+Each gap is a gsvk primitive to design first; rowsolve keeps the policy.
+
+| vkjet feature | Needs in gsvk | Used by |
+|---|---|---|
+| Wrapped rows at τ > 0 (soft-wrapped loss, GN weight unchanged) | a per-residual loss ρ with its ψ in the gradient | in vivo Doppler: production τ = 0.10 |
+| Wrapped rows at τ = 0 | nothing: `ops.wrap(r, m)` | the CFD phantom |
+| ALM multiplier splitting | per-sample ‖J_i‖² and residuals on the GPU | optional (`multipliers`) |
+| Minibatching | a sample subset per call (a range after a permute) | optional |
+| Fused quadrature nodes | node expansion inside the kernel | speed only: `cell_samples` expands now |
+
+## 8. Build order
+
+1. **The package:** `pyproject.toml` (numpy, gsvk from `~/gsvk`), the test
+   runner, a README.
+2. **`Field` and `Term`:** levels, binding a term to a level's space (jet →
+   tpbs, encoding, sorting), `cell_samples`.
+3. **The solve with Jacobi:** GN–LM, PCG in Map programs, capture, the
+   stopping rules, `Result`; tested against a dense numpy Gauss–Newton on
+   small problems.
+4. **BPX:** level diagonals, transfers, the non-nested composition; tested
+   on CG iterations against Jacobi.
+5. **The CFD phantom** in rowsolve's terms, against vkjet's scores and time.
+6. Then §7's gaps, each as a gsvk design first.
+
+## 9. Open decisions
+
+1. **How a term names its derivatives:** tuples of axes, the program
+   indexing `E[j][c]` as gsvk does (recommended, as in §2), or named jets
+   (`E.ux[c]`).
+2. **Where weights live:** in the program (`k.w`, recommended: a weight
+   change is free and the program says what it does) or a `Term(weight=…)`
+   that rowsolve multiplies in.
+3. **Field hierarchy:** coarse knots plus `levels` (recommended) or a list of
+   spaces as the main form; both are supported.
+4. **Quadrature nodes:** vkjet's pcg32 positions (bit-compatible with its
+   bind order) or any deterministic node rule (recommended: Latin-hypercube
+   per cell, which vkjet's DESIGN.md lists as an open improvement).
+5. **The first parity target:** the CFD phantom at τ = 0 (recommended,
+   needs no gsvk gap), before the in vivo case at τ = 0.10.
