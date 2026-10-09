@@ -1,8 +1,7 @@
 # rowsolve — design
 
-**Status: design only (2026-10-09).** Nothing is implemented. Undecided points
-are marked **Open** and collected in §9, each with a recommendation; §8 gives
-the build order.
+**Status: being built** (decisions ruled 2026-10-09, §9). §8 gives the build
+order.
 
 rowsolve fits a field, a tensor-product spline with channels, to residuals
 stated as gsvk programs: Gauss–Newton with Levenberg–Marquardt damping, a
@@ -176,18 +175,12 @@ Each gap is a gsvk primitive to design first; rowsolve keeps the policy.
 5. **The CFD phantom** in rowsolve's terms, against vkjet's scores and time.
 6. Then §7's gaps, each as a gsvk design first.
 
-## 9. Open decisions
+## 9. Decisions
 
-1. **How a term names its derivatives:** tuples of axes, the program
-   indexing `E[j][c]` as gsvk does (recommended, as in §2), or named jets
-   (`E.ux[c]`).
-2. **Where weights live:** in the program (`k.w`, recommended: a weight
-   change is free and the program says what it does) or a `Term(weight=…)`
-   that rowsolve multiplies in.
-3. **Field hierarchy:** coarse knots plus `levels` (recommended) or a list of
-   spaces as the main form; both are supported.
-4. **Quadrature nodes:** vkjet's pcg32 positions (bit-compatible with its
-   bind order) or any deterministic node rule (recommended: Latin-hypercube
-   per cell, which vkjet's DESIGN.md lists as an open improvement).
-5. **The first parity target:** the CFD phantom at τ = 0 (recommended,
-   needs no gsvk gap), before the in vivo case at τ = 0.10.
+Ruled 2026-10-09: the recommendations.
+1. **Derivatives** are tuples of axes; the program indexes `E[j][c]`.
+2. **Weights** live in the program (`k.w`).
+3. **The hierarchy** is coarse knots plus `levels`; `Field(spaces=…)` takes
+   a list too.
+4. **Quadrature nodes** are a Latin hypercube per cell.
+5. **The first parity target** is the CFD phantom at τ = 0.
