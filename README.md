@@ -19,10 +19,12 @@ data = rowsolve.Term(lambda E, p, k: [k.w * (E[0][0] - p[0])], x, payload=y, con
 smooth = rowsolve.Term(lambda E, p, k: [k.w * E[0][0], k.w * E[1][0]],
                        rowsolve.cell_samples(field, k=2), jet=[(0, 0), (1, 1)],
                        consts={'w': 1e-2 / 2 ** 0.5})
+result = rowsolve.solve(field, [data, smooth], rowsolve.GaussNewton(steps=30, cg_iters=24))
+y_fit = result(x)                       # (n, n_ch); result.dx(0)(x) for a derivative
 ```
 
-Status: `Field`, `Term` and `cell_samples` are built; the solve and the
-preconditioners are next (DESIGN.md §8).
+Status: `Field`, `Term`, `cell_samples` and the Gauss–Newton solve with a
+Jacobi-preconditioned CG are built; BPX is next (DESIGN.md §8).
 
 ## Tests
 
