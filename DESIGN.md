@@ -1,7 +1,7 @@
 # rowsolve — design
 
-**Status: being built** (decisions ruled 2026-10-09, §9). §8 gives the build
-order.
+**Status: being built** (decisions ruled 2026-10-09, §9): steps 1–4 of §8
+are in; the CFD phantom is next.
 
 rowsolve fits a field, a tensor-product spline with channels, to residuals
 stated as gsvk programs: Gauss–Newton with Levenberg–Marquardt damping, a

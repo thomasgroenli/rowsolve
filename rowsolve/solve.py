@@ -12,7 +12,7 @@ import numpy as np
 import gsvk
 from gsvk import ops
 
-__all__ = ['GaussNewton', 'Result', 'solve']
+__all__ = ['BPX', 'GaussNewton', 'Jacobi', 'Result', 'solve']
 
 # Scalar slots of the solver's device tensor.
 MU, RZ_A, RZ_B, PAP, GD, DDD, N_SLOTS = 0, 1, 2, 3, 4, 5, 8
@@ -48,11 +48,94 @@ class _Programs:
             cls.direction = gsvk.Map(
                 lambda z, p, k: [z + ops.where(k.rz > 0.0, k.rzn / k.rz, 0.0) * p],
                 k=('rz', 'rzn'))
+            # the general preconditioner's passes: z comes from the preconditioner
+            cls.init_r = gsvk.Map(lambda g, k: [0.0 * g, -g])
+            cls.first = gsvk.Map(lambda r, z, k: ([z], r * z), k=('rz',), sum='rz')
+
+            def update_xr(x, r, p, ap, k):
+                alpha = ops.where(k.pap > 0.0, k.rz / k.pap, 0.0)
+                return [x + alpha * p, r - alpha * ap]
+            cls.update_xr = gsvk.Map(update_xr, k=('rz', 'pap'))
+            cls.mul = gsvk.Map(lambda a, b, k: [a * b])
             cls.dot = gsvk.Map(lambda a, b, k: ([], a * b), k=('out',), sum='out')
+            cls.max = gsvk.Map(lambda a, k: ([], a), k=('out',), max='out')
+            cls.inv_floor = gsvk.Map(lambda d, k: [1.0 / (d + k.floor)], k=('floor',))
             cls.quad = gsvk.Map(lambda x, d, k: ([], x * d * x), k=('out',), sum='out')
             cls.add = gsvk.Map(lambda c, x, k: [c + x])
             cls._done = True
         return cls
+
+
+class Jacobi:
+    """z = r / (diag(H)(1 + μ)), the diagonal of the damped system; 0 where
+    nothing observes a coefficient. Fused into the CG's update pass."""
+
+    def __repr__(self):
+        return 'Jacobi()'
+
+
+class BPX:
+    """The BPX multilevel preconditioner (DESIGN.md §4), vkjet's formula:
+
+        z = r / (d_L + f_L) + Σ_{l<L} P_l [ (P_lᵀ r) / (d_l + f_l) ],   f_l = floor · max d_l
+
+    ``d_l`` is diag(JᵀJ) of the same terms bound to level ``l``'s space at
+    coefficients 0, computed once per solve; ``P_l`` the exact
+    prolongation from level ``l`` to the finest (a gsvk.Kron), composed with
+    a pruned L2 projection when the field has a non-nested ``top``. The
+    damping μ does not enter (as in vkjet)."""
+
+    def __init__(self, floor: float = 1e-2, prune: float = 0.02):
+        self.floor, self.prune = float(floor), float(prune)
+
+    def setup(self, field, terms, dev, programs):
+        return _BPXState(self, field, terms, dev, programs)
+
+    def __repr__(self):
+        return f'BPX(floor={self.floor}, prune={self.prune})'
+
+
+class _BPXState:
+
+    def __init__(self, bpx, field, terms, dev, P):
+        self.P = P
+        fine = field.levels[-1]
+        orders = [t.order(field.space, dev) for t in terms]
+        self.inv = []                  # 1 / (d + floor max d) per level, the finest first
+        self.kron, self.buf = [], []
+        S = dev.zeros((1,))
+        spaces = [field.space] + list(field.levels[:-1])
+        for lv, space in enumerate(spaces):
+            shape = (*space.shape, field.n_ch)
+            fit = gsvk.Fit(dev.zeros(shape), [t.bind(space, dev, o) for t, o in zip(terms, orders)])
+            d = dev.zeros(shape)
+            fit.diagonal(d, accumulate=False)
+            P.max([], [d], k=S, at={'out': 0})
+            dmax = float(S.numpy()[0])
+            inv = dev.empty(shape)
+            P.inv_floor([inv], [d], k=dev.tensor(np.array([bpx.floor * dmax], np.float32)),
+                        at={'floor': 0})
+            self.inv.append(inv)
+            if lv == 0:
+                continue
+            K = gsvk.prolongation(space, fine)
+            if field.top is not None:
+                Q = gsvk.projection(fine, field.top)
+                K = gsvk.Kron([q.prune(bpx.prune) @ k for q, k in zip(Q.mats, K.mats)])
+            buf = dev.zeros(shape)
+            fine_shape = (*field.space.shape, field.n_ch)
+            K.T.apply(dev.zeros(fine_shape), buf, accumulate=False)    # uploads, pass order
+            K.apply(buf, dev.zeros(fine_shape), accumulate=False)
+            self.kron.append(K)
+            self.buf.append(buf)
+
+    def apply(self, r, z):
+        P = self.P
+        P.mul([z], [r, self.inv[0]])
+        for K, buf, inv in zip(self.kron, self.buf, self.inv[1:]):
+            K.T.apply(r, buf, accumulate=False)
+            P.mul([buf], [buf, inv])
+            K.apply(buf, z)
 
 
 @dataclass
@@ -67,6 +150,7 @@ class GaussNewton:
     max_rejects: consecutive rejections before the solve stops.
     capture    : record the CG solve once and replay it (False: issue the
                  calls every time; the same arithmetic).
+    precond    : :class:`Jacobi` (default) or :class:`BPX`.
     """
     steps: int = 50
     cg_iters: int = 24
@@ -77,6 +161,7 @@ class GaussNewton:
     stop_window: int = 5
     max_rejects: int = 10
     capture: bool = True
+    precond: object = None
 
 
 class Result:
@@ -129,13 +214,16 @@ def solve(field, terms, method: GaussNewton | None = None, *, device: gsvk.Devic
         else:
             C.write(np.asarray(init, np.float32).reshape(field.shape))
     fit = gsvk.Fit(C, [t.bind(space, dev, t.order(space, dev)) for t in terms])
-    return _GaussNewton(method, field, fit, C, dev, callback).run()
+    pre = method.precond if method.precond is not None else Jacobi()
+    state = None if isinstance(pre, Jacobi) else pre.setup(field, terms, dev, _Programs.get())
+    return _GaussNewton(method, field, fit, C, dev, callback, state).run()
 
 
 class _GaussNewton:
 
-    def __init__(self, method, field, fit, C, dev, callback):
+    def __init__(self, method, field, fit, C, dev, callback, precond=None):
         self.m, self.field, self.fit, self.C, self.dev = method, field, fit, C, dev
+        self.precond = precond          # None: Jacobi, fused into the passes
         self.callback = callback
         shape = field.shape
         self.g, self.d = dev.zeros(shape), dev.zeros(shape)
@@ -149,15 +237,25 @@ class _GaussNewton:
     def _cg_and_trial(self):
         """The step's calls: the CG solve of (H + μD) x = -g from x = 0, the
         dots of the predicted decrease, the trial point c + x and its loss."""
-        P, S = self.P, self.S
+        P, S, M = self.P, self.S, self.precond
         x, r, z, p, ap, g, d = self.x, self.r, self.z, self.p, self.ap, self.g, self.d
-        P.init([x, r, z, p], [g, d], k=S, at={'mu': MU, 'rz': RZ_A})
+        if M is None:
+            P.init([x, r, z, p], [g, d], k=S, at={'mu': MU, 'rz': RZ_A})
+        else:
+            P.init_r([x, r], [g])
+            M.apply(r, z)
+            P.first([p], [r, z], k=S, at={'rz': RZ_A})
         for i in range(self.m.cg_iters):
             rz, rzn = (RZ_A, RZ_B) if i % 2 == 0 else (RZ_B, RZ_A)
             self.fit.hvp(p, ap, accumulate=False)
             P.matvec([ap], [ap, d, p], k=S, at={'mu': MU, 'pap': PAP})
-            P.update([x, r, z], [x, r, p, ap, d], k=S,
-                     at={'mu': MU, 'rz': rz, 'pap': PAP, 'rzn': rzn})
+            if M is None:
+                P.update([x, r, z], [x, r, p, ap, d], k=S,
+                         at={'mu': MU, 'rz': rz, 'pap': PAP, 'rzn': rzn})
+            else:
+                P.update_xr([x, r], [x, r, p, ap], k=S, at={'rz': rz, 'pap': PAP})
+                M.apply(r, z)
+                P.dot([], [r, z], k=S, at={'out': rzn})
             P.direction([p], [z, p], k=S, at={'rz': rz, 'rzn': rzn})
         P.dot([], [g, x], k=S, at={'out': GD})
         P.quad([], [x, d], k=S, at={'out': DDD})
