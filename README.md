@@ -26,7 +26,23 @@ y_fit = result(x)                       # (n, n_ch); result.dx(0)(x) for a deriv
 
 Status: `Field`, `Term`, `cell_samples`, the Gauss–Newton solve and its
 preconditioners (Jacobi, BPX, including a non-nested `top` space) are
-built. Next: the CFD phantom against vkjet (DESIGN.md §8).
+built, and the CFD phantom runs (`examples/cfd_phantom.py`). Next: the
+gsvk gaps of DESIGN.md §7.
+
+**The CFD phantom** (vkflow's flow5 recipe, production path: 1M unwrapped
+velocity and 1M wall-image rows, Navier–Stokes, continuity and optical flow
+at k = 2 nodes in 3.25M occupied cells, 48³×80 cells, 105 steps of 24 CG
+iterations with BPX), on an RTX 3090, against vkjet on the same recipe:
+
+| | vkjet | rowsolve |
+|---|---|---|
+| Solve | ~649 s | 593 s |
+| Diastole u/v/w (shell) | .938/.857/.996 (.601/.431/.976) | .943/.875/.996 (.642/.487/.977) |
+| Systole u/v/w (shell) | .917/.912/.988 (.868/.839/.967) | .921/.917/.989 (.881/.853/.970) |
+
+The objectives differ (clamped boundaries and Latin-hypercube nodes in
+rowsolve, periodic bases with clamped x and pcg32 nodes in vkjet), so the
+losses (277.4 and 223.3) are not comparable; the scores are.
 
 **Float32 within a step.** Each CG solve runs in float32, so on a stiff
 problem (a penalty whose second derivatives make H span five orders) its
@@ -34,6 +50,12 @@ true residual stops at about ε·‖H‖·‖x‖ however many iterations run; t
 next Gauss–Newton step starts from the true gradient and refines further.
 On a 64² penalty-dominated fit, BPX with 24 iterations left 73%, 39% and 4%
 of the loss gap after 1, 3 and 10 steps, where Jacobi with 60 left 99%.
+
+## Examples
+
+```sh
+python examples/cfd_phantom.py --device 2      # the CFD phantom: about 10 min on a 3090
+```
 
 ## Tests
 

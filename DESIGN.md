@@ -1,7 +1,8 @@
 # rowsolve — design
 
-**Status: being built** (decisions ruled 2026-10-09, §9): steps 1–4 of §8
-are in; the CFD phantom is next.
+**Status: being built** (decisions ruled 2026-10-09, §9): steps 1–5 of §8
+are in. On the CFD phantom rowsolve matched or beat vkjet's scores on every
+component in 593 s against vkjet's ~649 s (README). Next: §7's gaps.
 
 rowsolve fits a field, a tensor-product spline with channels, to residuals
 stated as gsvk programs: Gauss–Newton with Levenberg–Marquardt damping, a

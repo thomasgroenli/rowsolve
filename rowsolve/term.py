@@ -108,22 +108,31 @@ def _cells(space: gsvk.Space):
     return out
 
 
-def cell_samples(field, k: int = 1, seed: int = 0) -> np.ndarray:
+def cell_samples(field, k: int = 1, seed: int = 0, cells=None) -> np.ndarray:
     """``k`` world positions in every cell of ``field``'s unknown space
     (finite intervals of non-zero width on each axis), a Latin hypercube
     per cell: on each axis the cell is cut into ``k`` strata and each point
-    takes a different one. Cell-major order. A term over them, as a
+    takes a different one. ``cells``, ``(m, ndim)`` integer indices into
+    those intervals, restricts them to a set of cells (a lumen, say), in the
+    order given; by default every cell, cell-major. A term over them, as a
     quadrature of its cells, weights its residuals by ``1/√k``."""
     k = int(k)
     if k < 1:
         raise ValueError(f'cell_samples: k must be at least 1, got {k}')
     rng = np.random.default_rng(seed)
-    cells = _cells(field.space)
-    counts = [len(lo) for lo, _ in cells]
-    n_cells = math.prod(counts)
-    idx = np.indices(counts).reshape(len(counts), -1).T             # (n_cells, ndim)
+    edges = _cells(field.space)
+    counts = [len(lo) for lo, _ in edges]
+    if cells is None:
+        idx = np.indices(counts).reshape(len(counts), -1).T             # (n_cells, ndim)
+    else:
+        idx = np.asarray(cells, np.int64)
+        if idx.ndim != 2 or idx.shape[1] != len(counts) or (idx < 0).any() \
+                or (idx >= np.array(counts)).any():
+            raise ValueError(f'cell_samples: cells must be (m, {len(counts)}) indices below '
+                             f'{counts}')
+    n_cells = len(idx)
     out = np.empty((n_cells, k, len(counts)))
-    for d, (lo, hi) in enumerate(cells):
+    for d, (lo, hi) in enumerate(edges):
         strata = np.argsort(rng.random((n_cells, k)), axis=1)        # a permutation per cell
         u = (strata + rng.random((n_cells, k))) / k
         a, w = lo[idx[:, d]], (hi - lo)[idx[:, d]]

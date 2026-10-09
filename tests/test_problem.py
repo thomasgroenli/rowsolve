@@ -122,6 +122,13 @@ class CellSamples(unittest.TestCase):
                         self.assertEqual(len(set(strata)), k)
         np.testing.assert_array_equal(rowsolve.cell_samples(field, 2, seed=1),
                                       rowsolve.cell_samples(field, 2, seed=1))
+        sub = rowsolve.cell_samples(field, k=2, seed=4, cells=[[2, 1], [0, 0]])
+        self.assertEqual(sub.shape, (4, 2))
+        self.assertTrue(((sub[:2, 0] >= 2.0) & (sub[:2, 0] < 3.0)).all())
+        self.assertTrue(((sub[:2, 1] >= 0.0) & (sub[:2, 1] < 1.0)).all())
+        self.assertTrue(((sub[2:, 0] >= 0.0) & (sub[2:, 0] < 0.5)).all())
+        with self.assertRaises(ValueError):
+            rowsolve.cell_samples(field, 1, cells=[[3, 0]])
         with self.assertRaises(ValueError):
             rowsolve.cell_samples(field, 0)
 
