@@ -3,8 +3,6 @@ space on a device as a gsvk.Term."""
 
 from __future__ import annotations
 
-import math
-
 import numpy as np
 
 import gsvk
@@ -14,7 +12,8 @@ __all__ = ['Term', 'cell_samples']
 
 class Term:
     """A residual block (DESIGN.md §2): ``program(E, p, k) -> [residuals]``
-    at world positions ``x``, the loss ``½ Σ r²``.
+    at world positions ``x``, the loss ``Σ ρ(r)``: ``½ r²`` unless ``loss``
+    says otherwise.
 
     jet     : the derivatives the program reads, each a tuple of axes: ``()``
               the value, ``(1,)`` ∂/∂x₁, ``(1, 1)`` ∂²/∂x₁², ``(0, 2)``
@@ -23,12 +22,19 @@ class Term:
     payload : per-sample data, ``(n, P)``, read as ``p[i]``; or None.
     consts  : ``{name: value}`` read as ``k.name``. Weight a term here
               (``k.w``): a change needs no recompile.
+    loss    : each residual's loss, as gsvk.Term's: ``loss(r, p, k) -> rho``
+              or ``(rho, W)``, one for every residual or a list (None for
+              ``½ r²``); :mod:`rowsolve.losses` has the wrapped Gaussian and
+              the cosine. Weight a lossy residual by scaling r (and a
+              wrapped one's period with it): the default W = 1 assumes ρ is
+              normalised to ``½ r²`` at 0.
 
     A term is a specification: the solver binds it to each space it needs
     (:meth:`bind`), with its samples sorted by cell once.
     """
 
-    def __init__(self, program, x, *, jet=((),), payload=None, consts=None, name=None):
+    def __init__(self, program, x, *, jet=((),), payload=None, consts=None, name=None,
+                 loss=None):
         x = np.asarray(x, np.float64)
         if x.ndim != 2 or x.shape[0] < 1:
             raise ValueError(f'Term: x must be (n >= 1, ndim), got shape {x.shape}')
@@ -48,6 +54,7 @@ class Term:
         self.program, self.x, self.jet, self.payload = program, x, jet, payload
         self.consts = dict(consts or {})
         self.name = name
+        self.loss = loss
         self._order = {}
 
     @property
@@ -91,7 +98,7 @@ class Term:
         if self.payload is not None:
             pay = dev.tensor((self.payload if order is None else self.payload[order])
                              .astype(np.float32))
-        return gsvk.Term(tpbs, self.program, enc, pay, self.consts)
+        return gsvk.Term(tpbs, self.program, enc, pay, self.consts, self.loss)
 
     def __repr__(self):
         return f'Term({self.name or "unnamed"}, n={self.n}, jet={self.jet})'

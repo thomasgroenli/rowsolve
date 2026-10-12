@@ -2,7 +2,10 @@
 
 **Status: being built** (decisions ruled 2026-10-09, §9): steps 1–5 of §8
 are in. On the CFD phantom rowsolve matched or beat vkjet's scores on every
-component in 593 s against vkjet's ~649 s (README). Next: §7's gaps.
+component in 593 s against vkjet's ~649 s (README). Of §7's gaps, wrapped
+rows at τ > 0 are in (gsvk's per-residual loss, `rowsolve.losses`): with raw
+aliased readings rowsolve puts 96.93% of the lumen on the correct wrap
+branch, vkjet 96.72%. Next: the other gaps.
 
 rowsolve fits a field, a tensor-product spline with channels, to residuals
 stated as gsvk programs: Gauss–Newton with Levenberg–Marquardt damping, a
@@ -79,6 +82,13 @@ result.coef, result.losses, result.diagnostics
     The program sees `E[j][c]`, derivative `j` of channel `c`, as in gsvk.
   - `program`, `payload`, `consts`: as `gsvk.Term`. A term is weighted by
     scaling its residuals (`k.w`), so a weight changes without a recompile.
+  - `loss`: each residual's loss ρ(r, p, k), as `gsvk.Term`'s (gsvk
+    docs/LOSS.md); by default ½r². `rowsolve.losses` has vkjet's wrapped
+    Gaussian (`wrapped(r, m, tau)`) and the cosine (`cosine(r, m)`), each
+    normalised to ½r² at 0 with ρ'' ≤ 1, so gsvk's default Gauss–Newton
+    weight 1 bounds its curvature. The solve needs nothing else: `loss`,
+    `gradient` and `hvp` follow the loss, and LM's predicted reduction
+    holds for any quadratic model.
   - `x`: world positions `(n, ndim)`. rowsolve encodes them for each level
     and sorts each term's samples by cell once (the adjoint's grouped
     scatter needs that order).
@@ -156,7 +166,7 @@ Each gap is a gsvk primitive to design first; rowsolve keeps the policy.
 
 | vkjet feature | Needs in gsvk | Used by |
 |---|---|---|
-| Wrapped rows at τ > 0 (soft-wrapped loss, GN weight unchanged) | a per-residual loss ρ with its ψ in the gradient | in vivo Doppler: production τ = 0.10 |
+| Wrapped rows at τ > 0 (soft-wrapped loss, GN weight unchanged) | **done**: `gsvk.Term(loss=...)`, `rowsolve.losses.wrapped` | in vivo Doppler: production τ = 0.10 |
 | Wrapped rows at τ = 0 | nothing: `ops.wrap(r, m)` | the CFD phantom |
 | ALM multiplier splitting | per-sample ‖J_i‖² and residuals on the GPU | optional (`multipliers`) |
 | Minibatching | a sample subset per call (a range after a permute) | optional |

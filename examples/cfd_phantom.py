@@ -20,7 +20,14 @@ and the boundaries are the knot vector's, so the loss is not vkjet's: the
 comparison is the recipe's scores (u/v/w correlation with the CFD truth at
 peak diastole and systole, inside the lumen and on its shell) and time.
 
+With --venc v (vkflow's flow5_vkjet_video.py --venc v --tau t): the velocity
+rows carry the raw aliased reading s = wrap(V_z, v) and nothing unwraps them
+before the solve. They are their own term, with the wrapped-Gaussian loss of
+period m = 2v at temperature t (rowsolve.losses.wrapped); the wall-image
+rows stay a plain term.
+
 Run: python examples/cfd_phantom.py [--steps 105] [--cg 24] [--device 2]
+                                    [--venc 0.308 --tau 0.25]
 """
 
 from __future__ import annotations
@@ -84,15 +91,21 @@ def build(a):
     sp = (float(X[1] - X[0]), float(Y[1] - Y[0]), float(Z[1] - Z[0]))
     h = float(np.mean(sp))
     # data: the recipe's subsample of the unified rows
+    V = np.load(os.path.join(BASE, 'V.npy'))
     u = np.load(os.path.join(SF, 'cfd_z_synth_unified.npy'), mmap_mode='r')
     rng = np.random.default_rng(0)
     pick = np.sort(rng.choice(len(u), a.data, replace=False))
     u = u[pick]
     x, d = np.asarray(u['x'], np.float64), np.asarray(u['d'], np.float64)
-    V = np.load(os.path.join(BASE, 'V.npy'))
     mask = (np.abs(V) > 1e-4).any(axis=-1)
     ni = (nearest(T, x[:, 0]), nearest(X, x[:, 1]), nearest(Y, x[:, 2]), nearest(Z, x[:, 3]))
-    s = np.load(UNWRAP, mmap_mode='r')[ni].astype(np.float64)
+    if a.venc > 0:                          # the raw aliased reading; nothing unwraps it
+        vz = V[..., 2].astype(np.float64)[ni]
+        s = ((vz + a.venc) % (2 * a.venc)) - a.venc
+        print(f'[wrap]      venc {a.venc:g}, m {2 * a.venc:g}, tau {a.tau:g}; '
+              f'{100 * float((np.abs(vz) > a.venc).mean()):.2f}% of rows aliased', flush=True)
+    else:
+        s = np.load(UNWRAP, mmap_mode='r')[ni].astype(np.float64)
     # wall image: the shell of the segmentation, |sdf| <= 2h
     ind = shell_band(mask, sp, 2 * h).astype(np.float64)
     rng = np.random.default_rng(0)
@@ -123,9 +136,17 @@ def build(a):
     lam = PHYS * n_vel / len(cells)
     Lh = float(max(hi[1:] - lo[1:]))
 
-    data = rowsolve.Term(
-        lambda E, p, k: [sum(p[c] * E[0][c] for c in range(5)) - p[5]],
-        xd, payload=np.concatenate([dd, sd[:, None]], 1), name='data')
+    row = lambda E, p, k: [sum(p[c] * E[0][c] for c in range(5)) - p[5]]
+    pay = np.concatenate([dd, sd[:, None]], 1)
+    if a.venc > 0:                          # wrapped velocity rows, plain wall-image rows
+        vel = np.linalg.norm(dd[:, :3], axis=1) > 1e-6
+        m = 2 * a.venc
+        data = [rowsolve.Term(row, xd[vel], payload=pay[vel], consts={'tau': a.tau},
+                              loss=lambda r, p, k: rowsolve.losses.wrapped(r, m, k.tau),
+                              name='velocity (wrapped)'),
+                rowsolve.Term(row, xd[~vel], payload=pay[~vel], name='wall image')]
+    else:
+        data = [rowsolve.Term(row, xd, payload=pay, name='data')]
 
     def physics(E, p, k):
         val, dt = E[0], E[1]
@@ -146,10 +167,10 @@ def build(a):
     print(f'[problem]   {len(x):,} velocity + {len(x_seg):,} wall-image rows; '
           f'{len(cells):,} occupied cells x k={a.k} = {len(q):,} physics nodes x 5; '
           f'field {field.shape}  ({time.time() - t0:.0f}s)', flush=True)
-    return field, [data, phys], dict(T=T, X=X, Y=Y, Z=Z, V=V, mask=mask)
+    return field, data + [phys], dict(T=T, X=X, Y=Y, Z=Z, V=V, mask=mask)
 
 
-def scores(res, g):
+def scores(res, g, venc=0.0):
     T, X, Y, Z, V, mask = g['T'], g['X'], g['Y'], g['Z'], g['V'], g['mask']
     er = mask.copy()
     for _ in range(3):
@@ -173,6 +194,23 @@ def scores(res, g):
               f'   shell {cs[0]:.3f}/{cs[1]:.3f}/{cs[2]:.3f}'
               f'   max|w| {np.abs(U[m, 2]).max():.3f} (GT {np.abs(Vf[m, 2]).max():.3f})',
               flush=True)
+    if venc > 0:
+        # vkflow's branch index: a constant offset of a whole wrap over a
+        # region barely moves a correlation; the branch answers whether the
+        # unwrapping worked. Per frame, the lumen voxels whose fitted w lies
+        # on the truth's wrap branch.
+        m, ok, tot = 2 * venc, 0, 0
+        for tk in range(len(T)):
+            msk = mask[tk].reshape(-1)
+            q = np.concatenate([np.full((int(msk.sum()), 1), T[tk]), qp[msk]], 1)
+            wf = res(q)[:, 2]
+            vt = V[tk].reshape(-1, 3)[msk, 2].astype(np.float64)
+            sg = ((vt + venc) % m) - venc
+            ok += int((np.round((wf - sg) / m) == np.round((vt - sg) / m)).sum())
+            tot += len(vt)
+        out['branch'] = ok / max(tot, 1)
+        print(f'[branch]    {100 * ok / max(tot, 1):.3f}% of {tot:,} lumen samples on the correct '
+              'wrap branch', flush=True)
     return out
 
 
@@ -186,6 +224,11 @@ def main():
     ap.add_argument('--data', type=int, default=1_000_000)
     ap.add_argument('--device', type=int, default=None)
     ap.add_argument('--save', default=None, help='write the coefficients (.npy)')
+    ap.add_argument('--venc', type=float, default=0.0,
+                    help='> 0: raw aliased velocity rows, wrap(V_z, venc), with the wrapped '
+                         'loss (m = 2 venc); 0: the production path (unwrapped rows)')
+    ap.add_argument('--tau', type=float, default=0.25,
+                    help='the wrapped rows\' branch temperature, sigma = tau m')
     a = ap.parse_args()
     dev = gsvk.device(a.device)
     t0 = time.time()
@@ -209,7 +252,7 @@ def main():
           f'solve {time.time() - t1:.0f}s  total {time.time() - t0:.0f}s', flush=True)
     if a.save:
         np.save(a.save, res.coef.numpy())
-    scores(res, g)
+    scores(res, g, a.venc)
 
 
 if __name__ == '__main__':
