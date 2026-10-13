@@ -32,7 +32,7 @@ is a client of gsvk (the layering of 2026-10-06: volkano → gsvk → rowsolve
 |---|---|
 | Spaces per level, nested | `gsvk.bspline` on `KnotVector.refine` chains; `gsvk.Space` |
 | Derivatives on the same positions | `Space.dx` (same knots, table, stride) |
-| Residuals, gradient, JᵀJv, diag(JᵀJ), loss | `gsvk.Term`, `gsvk.Fit` (`gradient`, `hvp`, `diagonal`, `loss`) |
+| Residuals, gradient, JᵀJv, diag(JᵀJ), loss | `gsvk.Gather`, `gsvk.Scatter`, `gsvk.Map` with `gsvk.Derivatives` / `gsvk.vjp`, composed in `rowsolve.Fit` (docs/FIT.md; moved from gsvk with gsvk's core split) |
 | CG vector updates, dots, max | `gsvk.Map` (scalars in a device tensor; fused sum / max) |
 | One CG solve as one submission | `dev.capture()`, `replay()` |
 | BPX restriction and prolongation | `gsvk.prolongation` / `projection` → `Kron.T`, `Kron` |
@@ -80,12 +80,12 @@ result.coef, result.losses, result.diagnostics
   - `jet`: the derivatives the program reads, each a tuple of axes (`()` the
     value, `(1,)` ∂/∂x₁, `(1, 1)` ∂²/∂x₁², `(0, 2)` a mixed derivative).
     The program sees `E[j][c]`, derivative `j` of channel `c`, as in gsvk.
-  - `program`, `payload`, `consts`: as `gsvk.Term`. A term is weighted by
+  - `program`, `payload`, `consts`: as `rowsolve.fit.Term`. A term is weighted by
     scaling its residuals (`k.w`), so a weight changes without a recompile.
-  - `loss`: each residual's loss ρ(r, p, k), as `gsvk.Term`'s (gsvk
-    docs/LOSS.md); by default ½r². `rowsolve.losses` has vkjet's wrapped
+  - `loss`: each residual's loss ρ(r, p, k), as `rowsolve.fit.Term`'s
+    (docs/LOSS.md); by default ½r². `rowsolve.losses` has vkjet's wrapped
     Gaussian (`wrapped(r, m, tau)`) and the cosine (`cosine(r, m)`), each
-    normalised to ½r² at 0 with ρ'' ≤ 1, so gsvk's default Gauss–Newton
+    normalised to ½r² at 0 with ρ'' ≤ 1, so the Fit's default Gauss–Newton
     weight 1 bounds its curvature. The solve needs nothing else: `loss`,
     `gradient` and `hvp` follow the loss, and LM's predicted reduction
     holds for any quadratic model.
@@ -166,7 +166,7 @@ Each gap is a gsvk primitive to design first; rowsolve keeps the policy.
 
 | vkjet feature | Needs in gsvk | Used by |
 |---|---|---|
-| Wrapped rows at τ > 0 (soft-wrapped loss, GN weight unchanged) | **done**: `gsvk.Term(loss=...)`, `rowsolve.losses.wrapped` | in vivo Doppler: production τ = 0.10 |
+| Wrapped rows at τ > 0 (soft-wrapped loss, GN weight unchanged) | **done**: `Term(loss=...)`, `rowsolve.losses.wrapped` | in vivo Doppler: production τ = 0.10 |
 | Wrapped rows at τ = 0 | nothing: `ops.wrap(r, m)` | the CFD phantom |
 | ALM multiplier splitting | per-sample ‖J_i‖² and residuals on the GPU | optional (`multipliers`) |
 | Minibatching | a sample subset per call (a range after a permute) | optional |

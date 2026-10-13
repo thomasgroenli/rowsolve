@@ -24,7 +24,7 @@ result = rowsolve.solve(field, [data, smooth],
 y_fit = result(x)                       # (n, n_ch); result.dx(0)(x) for a derivative
 ```
 
-A residual's loss is ½r² unless its term gives another (gsvk docs/LOSS.md):
+A residual's loss is ½r² unless its term gives another (docs/LOSS.md):
 `rowsolve.losses` has vkjet's wrapped Gaussian for aliased readings and the
 cosine. The period and temperature can come from the payload or constants,
 and a constant changes without a recompile:
