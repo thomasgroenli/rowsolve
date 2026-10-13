@@ -92,7 +92,7 @@ class Terms(unittest.TestCase):
                     loss = lambda r, p, k: losses.wrapped(r, p[1], k.tau)
                 term = rowsolve.Term(lambda E, p, k: [E[0][0] - p[0]], x,
                                      payload=np.stack([s, m], 1), consts={'tau': tau}, loss=loss)
-                fit = gsvk.Fit(dev.tensor(coef), [term.bind(A, dev)])
+                fit = rowsolve.Fit(dev.tensor(coef), [term.bind(A, dev)])
                 r = fit.residuals()[0][:, 0].astype(np.float64)
                 g = fit.gradient(dev.zeros(field.shape), accumulate=False).numpy().ravel()
                 psi = soft_unwrap(r, m, tau)

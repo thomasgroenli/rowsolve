@@ -69,7 +69,7 @@ class Terms(unittest.TestCase):
         coef = self.rng.standard_normal(field.shape).astype(np.float32)
         C = dev.tensor(coef)
         perm = term.order(A, dev)
-        fit = gsvk.Fit(C, [term.bind(A, dev, perm)])
+        fit = rowsolve.Fit(C, [term.bind(A, dev, perm)])
         got = fit.residuals()[0]
         X = dev.tensor(x[perm].astype(np.float32))
         M = X @ A

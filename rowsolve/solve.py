@@ -12,6 +12,8 @@ import numpy as np
 import gsvk
 from gsvk import ops
 
+from .fit import Fit
+
 __all__ = ['BPX', 'GaussNewton', 'Jacobi', 'Result', 'solve']
 
 # Scalar slots of the solver's device tensor.
@@ -107,7 +109,7 @@ class _BPXState:
         spaces = [field.space] + list(field.levels[:-1])
         for lv, space in enumerate(spaces):
             shape = (*space.shape, field.n_ch)
-            fit = gsvk.Fit(dev.zeros(shape), [t.bind(space, dev, o) for t, o in zip(terms, orders)])
+            fit = Fit(dev.zeros(shape), [t.bind(space, dev, o) for t, o in zip(terms, orders)])
             d = dev.zeros(shape)
             fit.diagonal(d, accumulate=False)
             P.max([], [d], k=S, at={'out': 0})
@@ -213,7 +215,7 @@ def solve(field, terms, method: GaussNewton | None = None, *, device: gsvk.Devic
             C.copy_(init)
         else:
             C.write(np.asarray(init, np.float32).reshape(field.shape))
-    fit = gsvk.Fit(C, [t.bind(space, dev, t.order(space, dev)) for t in terms])
+    fit = Fit(C, [t.bind(space, dev, t.order(space, dev)) for t in terms])
     pre = method.precond if method.precond is not None else Jacobi()
     state = None if isinstance(pre, Jacobi) else pre.setup(field, terms, dev, _Programs.get())
     return _GaussNewton(method, field, fit, C, dev, callback, state).run()

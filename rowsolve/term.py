@@ -1,11 +1,13 @@
 """Residual blocks: a program over a jet at world positions, bound to a
-space on a device as a gsvk.Term."""
+space on a device as a rowsolve.fit.Term."""
 
 from __future__ import annotations
 
 import numpy as np
 
 import gsvk
+
+from . import fit
 
 __all__ = ['Term', 'cell_samples']
 
@@ -22,7 +24,7 @@ class Term:
     payload : per-sample data, ``(n, P)``, read as ``p[i]``; or None.
     consts  : ``{name: value}`` read as ``k.name``. Weight a term here
               (``k.w``): a change needs no recompile.
-    loss    : each residual's loss, as gsvk.Term's: ``loss(r, p, k) -> rho``
+    loss    : each residual's loss, as fit.Term's: ``loss(r, p, k) -> rho``
               or ``(rho, W)``, one for every residual or a list (None for
               ``½ r²``); :mod:`rowsolve.losses` has the wrapped Gaussian and
               the cosine. Weight a lossy residual by scaling r (and a
@@ -77,7 +79,7 @@ class Term:
         return perm
 
     def bind(self, space: gsvk.Space, dev: gsvk.Device, order: np.ndarray | None = None
-             ) -> gsvk.Term:
+             ) -> fit.Term:
         """This term on ``space``: one tpb per jet entry (``space.dx``
         chains, sharing the positions), the positions encoded on ``space``'s
         knot vectors in ``order`` (default: none), the payload alike."""
@@ -98,7 +100,7 @@ class Term:
         if self.payload is not None:
             pay = dev.tensor((self.payload if order is None else self.payload[order])
                              .astype(np.float32))
-        return gsvk.Term(tpbs, self.program, enc, pay, self.consts, self.loss)
+        return fit.Term(tpbs, self.program, enc, pay, self.consts, self.loss)
 
     def __repr__(self):
         return f'Term({self.name or "unnamed"}, n={self.n}, jet={self.jet})'
