@@ -427,8 +427,7 @@ class FitValidation(unittest.TestCase):
             Fit(self.dev.tensor(primal), [term])
         term, primal, _ = self.base(degp1=16, variants=[[0, 0]],
                                     program=lambda E, p, k: [E[0][0] - p[0]])
-        with self.assertRaisesRegex(InvalidError, 'degp1'):
-            Fit(self.dev.tensor(primal), [term]).residuals()
+        Fit(self.dev.tensor(primal), [term]).residuals()     # degp1 past 15: gsvk loops
         term, primal, _ = self.base(variants=[[0, 0], [1, 0], [2, 0], [3, 0], [4, 0]],
                                     program=lambda E, p, k: [sum((E[j][0] for j in range(5)), 0.0)
                                                              - p[0]])

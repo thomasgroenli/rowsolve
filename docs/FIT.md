@@ -83,7 +83,7 @@ fit.set_consts(1, w=0.5)                  # constants change without recompiling
 - **`tests/oracle.py`** `fit_term` is the float64 oracle of one term.
 
 Sorted positions (by cell, `gsvk.sort_plan`) matter as much as for
-`apply(adjoint=True)`: the adjoint pass uses the same grouped scatter. With
+any scatter: the adjoint pass uses the grouped scatter for sorted samples. With
 a plan, pass `plan.x_sorted` as `x` and the payload in the same order:
 `gsvk.permute(payload, payload_sorted, plan.sample_indices)`.
 

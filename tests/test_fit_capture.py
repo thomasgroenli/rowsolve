@@ -18,6 +18,11 @@ from rowsolve.fit import Fit
 from tests.cases import CASES, make_term
 from tests.common import device_under_test, rel_err, transfer_lock_order
 
+# One tpb applied and transposed: gsvk's identity programs (gsvk.apply until
+# gsvk's CORE.md §7.4).
+_A = gsvk.Gather(lambda E, k: [E[0][0]], components=1)
+_AT = gsvk.Scatter(lambda d, k: {(0, 0): d[0]}, components=1)
+
 _MOVE = gsvk.Map(lambda c, k: [0.9 * c + 0.01])
 
 
@@ -68,8 +73,8 @@ def body(w):
     w.fit.loss(w.L)
     w.upd([w.P], [w.P, w.g], k=w.S, at={'lr': 0})          # the primal moves:
     w.fit.hvp(w.v, w.hv2, accumulate=False)                # relinearises in the block
-    gsvk.apply(w.tpb, w.x, w.pa, w.da, accumulate=False)
-    gsvk.apply(w.tpb, w.x, w.pb, w.da, adjoint=True, accumulate=False)
+    _A([w.tpb], w.x, w.pa, [w.da], masked='keep')
+    _AT([w.tpb], w.x, w.pb, ins=[w.da], accumulate=False)
     gsvk.encode(w.axes, w.xw, w.xe)
     gsvk.histogram(w.axes, w.xe, w.si, w.bo)
     gsvk.permute(w.xe, w.xs, w.si)
