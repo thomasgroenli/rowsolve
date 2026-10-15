@@ -253,7 +253,8 @@ class _Plan:
         """What the saved state depends on besides the primal: the
         positions, the bases, the payload and the constants."""
         x, pay, t = self.term.x, self.pay, self.term
-        bases = tuple((b.coefficients.uid, b.coefficients.version, b.table.uid, b.table.version)
+        bases = tuple((b.pieces.uid, b.pieces.version) + (() if b.table is None else
+                                                          (b.table.uid, b.table.version))
                       for tpb in t.tpbs for b in tpb)
         return (x.uid, x.version, pay.uid, pay.version, self.K.uid, self.K.version, bases)
 
@@ -269,7 +270,7 @@ class Fit:
         if primal.dtype != _F32:
             raise gsvk.InvalidError(f'primal: dtype {primal.dtype}, expected float32')
         if primal.ndim < 2:
-            raise gsvk.NdimError(f'primal: ndim {primal.ndim}: (*extents, n_channels)')
+            raise gsvk.ShapeError(f'primal: ndim {primal.ndim}: (*extents, n_channels)')
         terms = list(terms)
         if not terms:
             raise gsvk.InvalidError('terms: empty')

@@ -126,8 +126,8 @@ class _BPXState:
                 K = gsvk.Kron([q.prune(bpx.prune) @ k for q, k in zip(Q.mats, K.mats)])
             buf = dev.zeros(shape)
             fine_shape = (*field.space.shape, field.n_ch)
-            K.T.apply(dev.zeros(fine_shape), buf, accumulate=False)    # uploads, pass order
-            K.apply(buf, dev.zeros(fine_shape), accumulate=False)
+            K.T.tune(dev.zeros(fine_shape))          # uploads; the faster pass order
+            K.tune(buf)
             self.kron.append(K)
             self.buf.append(buf)
 
@@ -212,7 +212,7 @@ def solve(field, terms, method: GaussNewton | None = None, *, device: gsvk.Devic
     C = dev.zeros(field.shape)
     if init is not None:
         if isinstance(init, gsvk.Tensor):
-            C.copy_(init)
+            C.copy_from(init)
         else:
             C.write(np.asarray(init, np.float32).reshape(field.shape))
     fit = Fit(C, [t.bind(space, dev, t.order(space, dev)) for t in terms])
@@ -261,7 +261,7 @@ class _GaussNewton:
             P.direction([p], [z, p], k=S, at={'rz': rz, 'rzn': rzn})
         P.dot([], [g, x], k=S, at={'out': GD})
         P.quad([], [x, d], k=S, at={'out': DDD})
-        self.backup.copy_(self.C)
+        self.backup.copy_from(self.C)
         P.add([self.C], [self.C, x])
         self.fit.loss(self.loss_out)
 
@@ -311,7 +311,7 @@ class _GaussNewton:
                 diag['pred_rel'].append(pred / max(loss + actual, 1e-300))
                 need_linearise = True
             else:
-                self.C.copy_(self.backup)             # back to c; g and D still hold
+                self.C.copy_from(self.backup)             # back to c; g and D still hold
                 mu = min(mu * nu, m.mu_max)
                 nu *= 2.0
                 rejects += 1

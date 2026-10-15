@@ -13,7 +13,7 @@ import numpy as np
 
 import gsvk
 from gsvk import ops
-from gsvk.errors import InvalidError, NdimError, ShapeError
+from gsvk.errors import InvalidError, ShapeError
 from rowsolve.fit import Fit, Term
 from tests.cases import CASES, make_term
 from tests.common import device_under_test, rel_err, transfer_lock_order
@@ -403,7 +403,7 @@ class FitValidation(unittest.TestCase):
     def test_addressing_must_match(self):
         term, primal, _ = self.base()
         b = term.tpbs[1][0]
-        term.tpbs[1][0] = gsvk.Basis1D(b.coefficients, 2, b.table)
+        term.tpbs[1][0] = gsvk.Basis1D(b.pieces, 2, b.table)
         with self.assertRaisesRegex(InvalidError, 'addressing'):
             Fit(self.dev.tensor(primal), [term]).residuals()
         term, primal, _ = self.base()
@@ -414,7 +414,7 @@ class FitValidation(unittest.TestCase):
 
     def test_shapes_and_limits(self):
         term, primal, _ = self.base()
-        with self.assertRaises((NdimError, ShapeError)):
+        with self.assertRaises(ShapeError):
             Fit(self.dev.zeros((9, 7, 2, 2)), [term]).residuals()
         with self.assertRaisesRegex(InvalidError, 'components'):
             Fit(self.dev.zeros((9, 7, 17)), [term])

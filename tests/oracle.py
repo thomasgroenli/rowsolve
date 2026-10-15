@@ -87,7 +87,8 @@ def fit_term(tpbs, strides, tables, x_encoded, primal, program, payload=None, co
                 J.append(val)
         return R + rho + psi + W + (J or [0.0 * R[0]])
     g = gsvk.Gather(full, components=C, k=names)
-    out = ref.gather(g, tpbs, strides, tables, x, primal, ins=[pay], k=consts)[0]
+    host = [[gsvk.Basis1D(c, s, t) for c, s, t in zip(tpb, strides, tables)] for tpb in tpbs]
+    out = ref.gather(g, host, x, primal, ins=[pay], k=consts)[0]
     rows, combos = walk(tpbs, sorted({j for j, _ in jet}), strides, tables, x, primal.shape[:-1])
     R, rho, psi, W = (out[rows, i * M:(i + 1) * M] for i in range(4))
     JE = np.zeros((len(rows), M, len(jet)))

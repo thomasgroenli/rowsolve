@@ -98,8 +98,7 @@ def make_term(dev, rng, extents, orders, C, n, variants, program, P=0, consts=No
     ndim = len(extents)
     strides = strides or [1] * ndim
     tabs = tables or [np.arange(o, dtype=np.int32)[None] for o in orders]
-    ttab = [gsvk.identity_table(dev, orders[d]) if tables is None else dev.tensor(tabs[d])
-            for d in range(ndim)]
+    ttab = [None if tables is None else dev.tensor(tabs[d]) for d in range(ndim)]
     pieces, bases = {}, {}
     for row in variants:
         for d, v in enumerate(row):

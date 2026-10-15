@@ -80,8 +80,7 @@ def make(dev, name, ndim, n, m, seed=0):
     for d in range(ndim):
         key = key * n + np.floor(x[:, d]).astype(np.int64)
     x = x[np.argsort(key, kind='stable')]
-    table = gsvk.identity_table(dev, 4)
-    bases = [gsvk.Basis1D(dev.tensor(p.astype(np.float32)), 1, table) for p in pieces(n)]
+    bases = [gsvk.Basis1D(dev.tensor(p.astype(np.float32))) for p in pieces(n)]
     tpbs = [[bases[v] for v in row] for row in variants(ndim)]
     term = Term(tpbs, fn, dev.tensor(gsvk.pack_encoded(x)),
                      dev.tensor(rng.standard_normal((m, P)).astype(np.float32)), consts)
@@ -128,10 +127,9 @@ def main():
         dual = dev.zeros((args.n_samples, 4))
         ta = 0.0
         for tpb in term.tpbs:
-            ta += timed(lambda: gsvk.apply(tpb, term.x, fit.primal, dual, accumulate=False),
+            ta += timed(lambda: gsvk.interpolate(tpb, term.x, fit.primal, dual),
                         dev, args.iters, args.reps)
-            ta += timed(lambda: gsvk.apply(tpb, term.x, g, dual, adjoint=True),
-                        dev, args.iters, args.reps)
+            ta += timed(lambda: gsvk.spread(tpb, term.x, g, dual), dev, args.iters, args.reps)
         p = fit.plans[0]
         print(f'{spec:14s} tpbs {len(term.tpbs)} jet {len(p.D.jet):2d} saved {p.n_saved:2d} | '
               f'gradient {tg:7.3f} ms  hvp {th:7.3f}  diagonal {td:7.3f}  loss {tl:6.3f}  '

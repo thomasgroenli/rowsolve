@@ -127,9 +127,8 @@ class Losses(unittest.TestCase):
                         return [val, pb(1.0)[0]]
                     return prog
                 g = gsvk.Gather(program(loss), components=1, k=names)
-                out = ref.gather(g, [[np.ones((1, 1, 1), np.float32)]], [1],
-                                 [np.zeros((1, 1), np.int32)], x, r[:, None], ins=[P],
-                                 k=consts)[0]
+                out = ref.gather(g, [[gsvk.Basis1D(np.ones((1, 1, 1), np.float32))]], x,
+                                 r[:, None], ins=[P], k=consts)[0]
                 rho, G = out[:, 0], out[:, 1]
                 h = 1e-6
                 fd = (host(loss, r + h, P, consts)[0] - host(loss, r - h, P, consts)[0]) / (2 * h)
