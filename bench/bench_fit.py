@@ -127,7 +127,7 @@ def main():
         dual = dev.zeros((args.n_samples, 4))
         ta = 0.0
         for tpb in term.tpbs:
-            ta += timed(lambda: gsvk.interpolate(tpb, term.x, fit.primal, dual),
+            ta += timed(lambda: gsvk.evaluate(tpb, term.x, fit.primal, dual),
                         dev, args.iters, args.reps)
             ta += timed(lambda: gsvk.spread(tpb, term.x, g, dual), dev, args.iters, args.reps)
         p = fit.plans[0]

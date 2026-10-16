@@ -68,7 +68,7 @@ def body(w):
     w.fit.loss(w.L)
     w.upd([w.P], [w.P, w.g], k=w.S, at={'lr': 0})          # the primal moves:
     w.fit.hvp(w.v, w.hv2, accumulate=False)                # relinearises in the block
-    gsvk.interpolate(w.tpb, w.x, w.pa, w.da)
+    gsvk.evaluate(w.tpb, w.x, w.pa, w.da)
     gsvk.spread(w.tpb, w.x, w.pb, w.da, accumulate=False)
     gsvk.encode(w.axes, w.xw, w.xe)
     gsvk.histogram(w.axes, w.xe, w.si, w.bo)
