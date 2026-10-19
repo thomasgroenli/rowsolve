@@ -38,8 +38,19 @@ doppler = rowsolve.Term(lambda E, p, k: [E[0][2] - p[0]], x, payload=readings,
 Status: `Field`, `Term` (with per-residual losses), `cell_samples`, the
 Gauss–Newton solve and its preconditioners (Jacobi, BPX, including a
 non-nested `top` space) are built, and the CFD phantom runs
-(`examples/cfd_phantom.py`), unwrapped or with raw aliased readings. Next:
-the remaining gsvk gaps of DESIGN.md §7.
+(`examples/cfd_phantom.py`), unwrapped or with raw aliased readings. In
+vivo parity with vkjet is reached (below). Next: cardiacrows on rowsolve's
+API, and the remaining gsvk gaps of DESIGN.md §7.
+
+**In vivo** (cardiacrows' accepted recipe on clip JA9EJG9O: 1.5M wrapped
+Doppler rows at τ = 0.10, 5.3M Itoh pair rows, B-mode and optical flow,
+polar continuity and Navier–Stokes at k = 2; 64×80×88 cells): cardiacrows
+builds the rows and `scripts/fit_rowsolve.py` there states each family as
+a rowsolve term, held to vkjet's row oracle by its tests. 35 steps of 12 CG
+iterations with BPX on an RTX 3090: rowsolve 8.0 s (0.11 s a step after 4 s
+of setup), vkjet 37.4 s (20 s of setup, 0.47 s a step). The wrapped-back
+branch panels and the videos agree; parity was judged on them (owner,
+2026-10-19), as the losses belong to different objectives.
 
 **The CFD phantom** (vkflow's flow5 recipe, production path: 1M unwrapped
 velocity and 1M wall-image rows, Navier–Stokes, continuity and optical flow

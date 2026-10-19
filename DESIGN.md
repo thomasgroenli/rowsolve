@@ -5,7 +5,11 @@ are in. On the CFD phantom rowsolve matched or beat vkjet's scores on every
 component in 593 s against vkjet's ~649 s (README). Of §7's gaps, wrapped
 rows at τ > 0 are in (gsvk's per-residual loss, `rowsolve.losses`): with raw
 aliased readings rowsolve puts 96.93% of the lumen on the correct wrap
-branch, vkjet 96.72%. Next: the other gaps.
+branch, vkjet 96.72%. **In vivo parity reached** (owner, 2026-10-19): on
+the accepted JA9EJG9O recipe, the same rows as vkjet's (cardiacrows
+`scripts/fit_rowsolve.py`, `notebooks/fit_invivo_rowsolve.ipynb`), 35
+steps in 8.0 s against vkjet's 37.4 s. Next: cardiacrows moves to
+rowsolve's API; the other gaps.
 
 rowsolve fits a field, a tensor-product spline with channels, to residuals
 stated as gsvk programs: Gauss–Newton with Levenberg–Marquardt damping, a
@@ -24,7 +28,7 @@ is a client of gsvk (the layering of 2026-10-06: volkano → gsvk → rowsolve
   judged on scores.
 - vkjet keeps serving cardiacrows and vkflow until rowsolve matches it on
   the CFD phantom and an in vivo case; cardiacrows then moves to rowsolve's
-  API.
+  API. Both are matched (in vivo: owner, 2026-10-19).
 
 ## 1. What gsvk provides
 
