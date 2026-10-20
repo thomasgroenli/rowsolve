@@ -42,9 +42,9 @@ is a client of gsvk (the layering of 2026-10-06: volkano → gsvk → rowsolve
 | BPX restriction and prolongation | `gsvk.prolongation` / `projection` → `Kron.T`, `Kron` |
 | Evaluating the result | `x @ (A @ c)`, `M.dx` |
 
-**Not in gsvk yet** (§7): a per-residual loss (wrapped Doppler rows at
-τ > 0), per-sample leverage for ALM multiplier splitting, a sample subset
-per call (minibatching), fused quadrature nodes (a speed gap only).
+**Not in gsvk yet** (§7): per-sample leverage for ALM multiplier splitting,
+and a sample subset per call (minibatching). The per-residual loss is in.
+Quadrature nodes stay explicit samples (§7).
 
 ## 2. Stating a problem
 
@@ -125,7 +125,14 @@ evaluations at the same point); and a cap on rejections.
 
 ### 4.1 Jacobi and BPX
 
-- **Jacobi:** `z = r / (diag(H)(1 + μ))`.
+- **Jacobi:** `z = r / (d(1 + μ) + floor·max d)`, `d = diag(H)` at the
+  linearisation, `floor = 1e-2` (BPX's finest level alone). Unfloored, it
+  failed in vivo (2026-10-20): coefficients reached only by basis tails have
+  d down to 1e-41 of max d, r/d steps them by ~1e16, the Marquardt damping
+  shrinks with d and cannot bound that, and optical flow's v·∇I, whose
+  Jacobian is 0 at c = 0, blew the trial loss to 1e26: every step rejected.
+  Measured in vivo at F = 1e-2·max d from c = 0: 16180 after 35 steps / CG 12
+  (BPX 16764); 1e-3 gave 16382, 1e-1 21338; vkjet's `r/(d + μ)` 21062.
 - **BPX** (vkjet's formula):
 
       z = r / (d_L + f_L) + Σ_{l<L} P_l [ (P_lᵀ r) / (d_l + f_l) ],   f_l = floor·max d_l
@@ -174,7 +181,14 @@ Each gap is a gsvk primitive to design first; rowsolve keeps the policy.
 | Wrapped rows at τ = 0 | nothing: `ops.wrap(r, m)` | the CFD phantom |
 | ALM multiplier splitting | per-sample ‖J_i‖² and residuals on the GPU | optional (`multipliers`) |
 | Minibatching | a sample subset per call (a range after a permute) | optional |
-| Fused quadrature nodes | node expansion inside the kernel | speed only: `cell_samples` expands now |
+
+**Quadrature is explicit** (owner, 2026-10-19). A term's quadrature nodes are its samples,
+made by `cell_samples`. gsvk does no node expansion in a kernel: that would clutter its
+contract as a pure tpb compute library. The case for expansion had been construction
+time, and the build never spent its time on nodes. Measured 2026-10-19:
+- in vivo: 400k nodes in 0.07 s, bound in 0.1 s;
+- the CFD phantom: 6.5M nodes in 2.8 s, bound in 1.0 s per level, about 1% of its 593 s
+  solve.
 
 ## 8. Build order
 

@@ -147,6 +147,29 @@ class NonlinearProblems(unittest.TestCase):
         self.assertFalse(c[~seen].any())
         self.assertLess(res.loss, 1e-6)
 
+    def test_tail_coefficient(self):
+        """Data on v below 4 and one sample just past it, so the coefficient
+        on [4, 8] is reached by a basis tail alone (diag(H) ~ 1e-20), beside
+        v·I, whose Jacobian is 0 at v = I = 0 (in vivo's optical flow). The
+        unfloored Jacobi steps ~1e9 there and LM rejects every step; the
+        floored one solves."""
+        field = rowsolve.Field([KV(np.linspace(0.0, 8.0, 9))], order=4, levels=1, n_ch=2)
+        xv = np.concatenate([np.linspace(0.0, 3.9, 200), [4.001]])[:, None]
+        xa = np.linspace(0.0, 8.0, 400)[:, None]
+        terms = [rowsolve.Term(lambda E, p, k: [E[0][0] - p[0]], xv, payload=np.sin(xv[:, 0])),
+                 rowsolve.Term(lambda E, p, k: [E[0][1] - 1.0], xa),
+                 rowsolve.Term(lambda E, p, k: [E[0][0] * E[0][1]], xa)]
+
+        def run(pre):
+            return rowsolve.solve(field, terms, rowsolve.GaussNewton(steps=20, cg_iters=8,
+                                                                     precond=pre),
+                                  device=self.dev)
+        self.assertEqual(run(rowsolve.Jacobi(floor=0.0)).diagnostics['accepted'], 0)
+        res = run(rowsolve.Jacobi())
+        self.assertLess(res.losses[1], res.losses[0])
+        self.assertLess(res.loss, 0.1 * res.losses[0])
+        self.assertLess(np.abs(res.coef.numpy()).max(), 10.0)
+
 
 if __name__ == '__main__':
     unittest.main()

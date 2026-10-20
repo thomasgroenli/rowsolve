@@ -17,13 +17,13 @@ from .fit import Fit
 __all__ = ['BPX', 'GaussNewton', 'Jacobi', 'Result', 'solve']
 
 # Scalar slots of the solver's device tensor.
-MU, RZ_A, RZ_B, PAP, GD, DDD, N_SLOTS = 0, 1, 2, 3, 4, 5, 8
+MU, RZ_A, RZ_B, PAP, GD, DDD, FLOOR, N_SLOTS = 0, 1, 2, 3, 4, 5, 6, 8
 
 
-def _jacobi(r, d, mu):
-    """z = r / (d (1 + μ)), the diagonal of H + μ diag(H); 0 where nothing
-    observes a coefficient (its row of H is 0)."""
-    return ops.where(d > 0.0, r / (d * (1.0 + mu)), 0.0)
+def _jacobi(r, d, mu, floor):
+    """z = r / (d (1 + μ) + floor), the diagonal of H + μ diag(H) with an
+    absolute floor; 0 where nothing observes a coefficient (its row of H is 0)."""
+    return ops.where(d > 0.0, r / (d * (1.0 + mu) + floor), 0.0)
 
 
 class _Programs:
@@ -34,9 +34,10 @@ class _Programs:
     def get(cls):
         if not cls._done:
             cls.init = gsvk.Map(
-                lambda g, d, k: ([0.0 * g, -g, _jacobi(-g, d, k.mu), _jacobi(-g, d, k.mu)],
-                                 -g * _jacobi(-g, d, k.mu)),
-                k=('mu', 'rz'), sum='rz')
+                lambda g, d, k: ([0.0 * g, -g, _jacobi(-g, d, k.mu, k.floor),
+                                  _jacobi(-g, d, k.mu, k.floor)],
+                                 -g * _jacobi(-g, d, k.mu, k.floor)),
+                k=('mu', 'floor', 'rz'), sum='rz')
             cls.matvec = gsvk.Map(
                 lambda ap, d, p, k: ([ap + k.mu * d * p], p * (ap + k.mu * d * p)),
                 k=('mu', 'pap'), sum='pap')
@@ -44,9 +45,9 @@ class _Programs:
             def update(x, r, p, ap, d, k):
                 alpha = ops.where(k.pap > 0.0, k.rz / k.pap, 0.0)
                 r1 = r - alpha * ap
-                z = _jacobi(r1, d, k.mu)
+                z = _jacobi(r1, d, k.mu, k.floor)
                 return [x + alpha * p, r1, z], r1 * z
-            cls.update = gsvk.Map(update, k=('mu', 'rz', 'pap', 'rzn'), sum='rzn')
+            cls.update = gsvk.Map(update, k=('mu', 'floor', 'rz', 'pap', 'rzn'), sum='rzn')
             cls.direction = gsvk.Map(
                 lambda z, p, k: [z + ops.where(k.rz > 0.0, k.rzn / k.rz, 0.0) * p],
                 k=('rz', 'rzn'))
@@ -69,11 +70,22 @@ class _Programs:
 
 
 class Jacobi:
-    """z = r / (diag(H)(1 + μ)), the diagonal of the damped system; 0 where
-    nothing observes a coefficient. Fused into the CG's update pass."""
+    """z = r / (d (1 + μ) + floor · max d), d = diag(H): the diagonal of the
+    damped system, floored as BPX floors each level; 0 where nothing observes
+    a coefficient. Fused into the CG's update pass. ``max d`` is read at each
+    linearisation.
+
+    The floor bounds the step on coefficients that only the tails of the
+    basis reach (d down to 1e-41 of max d in vivo): there r / d is huge, the
+    Marquardt damping μ·diag(H) shrinks with d and bounds nothing, and a term
+    whose Jacobian vanishes at the linearisation (v·∇I at v = I = 0) sees the
+    step only at the trial point. floor = 0 is the unfloored diagonal."""
+
+    def __init__(self, floor: float = 1e-2):
+        self.floor = float(floor)
 
     def __repr__(self):
-        return 'Jacobi()'
+        return f'Jacobi(floor={self.floor})'
 
 
 class BPX:
@@ -218,14 +230,17 @@ def solve(field, terms, method: GaussNewton | None = None, *, device: gsvk.Devic
     fit = Fit(C, [t.bind(space, dev, t.order(space, dev)) for t in terms])
     pre = method.precond if method.precond is not None else Jacobi()
     state = None if isinstance(pre, Jacobi) else pre.setup(field, terms, dev, _Programs.get())
-    return _GaussNewton(method, field, fit, C, dev, callback, state).run()
+    return _GaussNewton(method, field, fit, C, dev, callback, state,
+                        pre.floor if state is None else 0.0).run()
 
 
 class _GaussNewton:
 
-    def __init__(self, method, field, fit, C, dev, callback, precond=None):
+    def __init__(self, method, field, fit, C, dev, callback, precond=None, floor=1e-2):
         self.m, self.field, self.fit, self.C, self.dev = method, field, fit, C, dev
         self.precond = precond          # None: Jacobi, fused into the passes
+        self.floor = floor              # Jacobi's, relative to max diag(H)
+        self.floor_abs = 0.0            # floor · max diag(H) at the linearisation
         self.callback = callback
         shape = field.shape
         self.g, self.d = dev.zeros(shape), dev.zeros(shape)
@@ -242,7 +257,7 @@ class _GaussNewton:
         P, S, M = self.P, self.S, self.precond
         x, r, z, p, ap, g, d = self.x, self.r, self.z, self.p, self.ap, self.g, self.d
         if M is None:
-            P.init([x, r, z, p], [g, d], k=S, at={'mu': MU, 'rz': RZ_A})
+            P.init([x, r, z, p], [g, d], k=S, at={'mu': MU, 'floor': FLOOR, 'rz': RZ_A})
         else:
             P.init_r([x, r], [g])
             M.apply(r, z)
@@ -253,7 +268,7 @@ class _GaussNewton:
             P.matvec([ap], [ap, d, p], k=S, at={'mu': MU, 'pap': PAP})
             if M is None:
                 P.update([x, r, z], [x, r, p, ap, d], k=S,
-                         at={'mu': MU, 'rz': rz, 'pap': PAP, 'rzn': rzn})
+                         at={'mu': MU, 'floor': FLOOR, 'rz': rz, 'pap': PAP, 'rzn': rzn})
             else:
                 P.update_xr([x, r], [x, r, p, ap], k=S, at={'rz': rz, 'pap': PAP})
                 M.apply(r, z)
@@ -267,7 +282,7 @@ class _GaussNewton:
 
     def _attempt(self, mu: float):
         s = np.zeros(N_SLOTS, np.float32)
-        s[MU] = mu
+        s[MU], s[FLOOR] = mu, self.floor_abs
         self.S.write(s)
         if not self.m.capture:
             self._cg_and_trial()
@@ -296,6 +311,9 @@ class _GaussNewton:
             if need_linearise:
                 fit.gradient(self.g, accumulate=False)
                 fit.diagonal(self.d, accumulate=False)
+                if self.precond is None and self.floor > 0:
+                    self.P.max([], [self.d], k=self.S, at={'out': FLOOR})
+                    self.floor_abs = self.floor * float(self.S.numpy()[FLOOR])
                 need_linearise = False
             new, pred = self._attempt(mu)
             diag['steps'] = step + 1
