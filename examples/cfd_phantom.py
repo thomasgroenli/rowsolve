@@ -13,6 +13,12 @@ The recipe's objective, stated on gsvk's terms instead of as vkjet rows:
 - **the field:** 5 channels (u, v, w, θ, I) on (t, x, y, z): t periodic, x,
   y, z clamped cubic B-splines (vkjet: periodic bases with x clamped), base
   grid (6, 6, 6, 10) refined three times to (48, 48, 48, 80) cells;
+- **the box:** t is the cycle. The frames are its cell centres (T[0] = dt/2),
+  so the period is len(T)·dt, on [T[0] − dt/2, T[-1] + dt/2]; on [T[0],
+  T[-1]] (vkjet's) the periodic knot vector puts the last frame on the
+  first. x, y, z span the voxels widened by 1e-3 of a finest cell at each
+  end: a knot vector reads x == hi on the left end's piece, and lumen voxels
+  lie on the z = Z[-1] face;
 - **the solve:** Gauss–Newton, 24 CG iterations, BPX over the 4 levels.
 
 Quadrature nodes are a Latin hypercube per cell, not vkjet's pcg32 nodes,
@@ -86,8 +92,14 @@ def build(a):
     t0 = time.time()
     ax = np.load(os.path.join(BASE, 'axes.npz'))
     T, X, Y, Z = (np.asarray(ax[k], np.float64) for k in 'TXYZ')
-    lo = np.array([T[0], X[0], Y[0], Z[0]])
-    hi = np.array([T[-1], X[-1], Y[-1], Z[-1]])
+    base = tuple(int(v) for v in a.base_grid.split(','))
+    finest = tuple(b << (a.levels - 1) for b in base)
+    dt = float(T[1] - T[0])
+    lo = np.array([T[0] - dt / 2, X[0], Y[0], Z[0]])           # the box: see the docstring
+    hi = np.array([T[-1] + dt / 2, X[-1], Y[-1], Z[-1]])
+    Lh = float(max(hi[1:] - lo[1:]))
+    pad = 1e-3 * (hi - lo) / finest
+    lo[1:], hi[1:] = lo[1:] - pad[1:], hi[1:] + pad[1:]
     sp = (float(X[1] - X[0]), float(Y[1] - Y[0]), float(Z[1] - Z[0]))
     h = float(np.mean(sp))
     # data: the recipe's subsample of the unified rows
@@ -119,12 +131,10 @@ def build(a):
     sd = np.concatenate([s, ind[it, ix, iy, iz]])
     n_vel = int((np.linalg.norm(dd[:, :3], axis=1) > 1e-6).sum())
 
-    base = tuple(int(v) for v in a.base_grid.split(','))
     kvs = [KV(np.linspace(lo[0], hi[0], base[0] + 1))]                 # t: periodic
     kvs += [KV(np.linspace(lo[i], hi[i], base[i] + 1)).left_pad(3).right_pad(3)
             for i in (1, 2, 3)]                                       # x, y, z: clamped
     field = rowsolve.Field(kvs, order=4, levels=a.levels, n_ch=5)
-    finest = tuple(b << (a.levels - 1) for b in base)
 
     # collocation: every occupied finest cell, k quadrature nodes each
     mi = np.nonzero(mask)
@@ -134,7 +144,6 @@ def build(a):
     cells = np.unique(cell, axis=0)
     q = rowsolve.cell_samples(field, k=a.k, seed=0, cells=cells)
     lam = PHYS * n_vel / len(cells)
-    Lh = float(max(hi[1:] - lo[1:]))
 
     row = lambda E, p, k: [sum(p[c] * E[0][c] for c in range(5)) - p[5]]
     pay = np.concatenate([dd, sd[:, None]], 1)
