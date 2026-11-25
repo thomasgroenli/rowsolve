@@ -1,10 +1,11 @@
 # The row system — design
 
-**Status: designed, not built.** Every item was ruled by the owner on
-2026-11-24 and 2026-11-25 (§10). The exceptions are the open items in §8.
+**Status: gsvk and rowsolve built; cardiacrows next** (§6). Every item was
+ruled by the owner on 2026-11-24 and 2026-11-25 (§10). The exceptions are
+the open items in §8.
 
-This document supersedes parts of rowsolve's DESIGN.md and of cardiacrows'
-docs/ROWSOLVE.md (§9).
+This document replaces rowsolve's former DESIGN.md and parts of
+cardiacrows' docs/ROWSOLVE.md (§9).
 
 The stack, as the owner set it on 2026-11-24:
 
@@ -126,7 +127,7 @@ A term has n rows, each producing M residuals:
 | `name` | for diagnostics |
 | `x` | (n, ndim) float64: positions in the space's coordinates. A NaN position masks its row. |
 | `payload` | (n, P) float64, read as `p[i]` |
-| `slots` | J basis slots, each a chain of space transforms applied to the header's space: `[]` the value, `[dx(1)]` ∂/∂x₁, `[dx(1), dx(2)]` a mixed derivative, and possibly `integral(d)` (§8) |
+| `slots` | J basis slots, each a chain of derivatives applied to the header's space, written as a tuple of axes: `()` the value, `(1,)` ∂/∂x₁, `(1, 2)` a mixed derivative. Stored as an int32 (J, S) array padded with −1. |
 | `residual` | a basis-reading Program: (E, p, k) → M residuals, unitless (§4.3) |
 | `loss` | none (½r² for every residual), one value Program for all residuals, or one per residual (none for ½r²): (r, p, k) → ρ or (ρ, W) |
 | `consts` | {name: float64}, read as `k.name` |
@@ -394,13 +395,15 @@ v1 is checked against the coarse-to-fine fit:
 
 The phantom follows only after that.
 
-## 6. Build order (proposed)
+## 6. Build order
 
-1. **gsvk:** Program as data (arrays, printer, versioning, `check()`, a
-   call inside a trace). Data forms for `Space1D` and `KnotVector`.
-2. **rowsolve:** the RowSystem (dict and npz, hash, validation), the
-   weighted objective (§2.4), `solve(system)` with the stage ladder inside
-   (knot removal, exact prolongation, Jacobi), and the solution's queries.
+1. **gsvk** (built, branch `program-data`): Program as data (arrays,
+   printer, versioning, `check()`, a call inside a trace); data forms for
+   `Space1D` and `Space` (gsvk docs/PROGRAM.md, SPACES.md §3.5).
+2. **rowsolve** (built, branch `rowsystem`): the RowSystem (dict and npz,
+   hash, validation, `check()`), the weighted objective (§2.4),
+   `solve(system)` with the stage ladder inside (knot removal, exact
+   prolongation, Jacobi), and the solution's queries.
 3. **cardiacrows:** the polar space and its chain rule, the v1 families,
    `from_boundary`, q and Δμ.
 4. **J9HBLGOS v1** against §5.
@@ -430,9 +433,10 @@ lines in 12 files, in docs, a few modules and one test.
 
 ## 8. Open
 
-- **Slot vocabulary.** Any chain of space transforms (dx and integral), or
-  a derivative multi-index only. Recommended: the chain, since `Space`
-  already has both.
+- **Slot vocabulary: settled by the build as derivative chains.** An
+  integral can't be a slot. `Space.integral` gives a space with another
+  coefficient set and a transform of the coefficients, so it isn't a basis
+  over the solution's coefficients, which every slot must be.
 - **The solver's default budget and stopping rule** (`None`).
 - **v1's values:** U and L (for example 1 m/s and 0.1 m), the scales, ν, τ
   and n.
@@ -443,7 +447,7 @@ lines in 12 files, in docs, a few modules and one test.
 
 ## 9. What this supersedes
 
-**rowsolve DESIGN.md:**
+**rowsolve's former DESIGN.md** (removed on the `rowsystem` branch):
 - §2: a caller-built `Field` and `Term`s → the RowSystem.
 - §9.1: derivative tuples → slots as space transforms.
 - §9.2: weights inside the program (`k.w`) → explicit weights (§2.4).
@@ -451,6 +455,8 @@ lines in 12 files, in docs, a few modules and one test.
   stages inside the solver.
 - §2: `cell_samples`' 1/√k weighting → Δμ.
 - §6: the per-step callback → after v1.
+- §4: BPX and the non-nested `top` space → removed; BPX returns as a
+  preconditioner choice later.
 
 **cardiacrows docs/ROWSOLVE.md:**
 - D1: positions in (t, x, z) → the scan's own grid: polar (t, r, θ) in v1.

@@ -1,8 +1,7 @@
-"""Least squares of one coefficient tensor against terms with programmable
-residuals, on gsvk's core (gsvk docs/CORE.md §6): each pass is a
-gsvk.Gather or gsvk.Scatter of a program derived with gsvk.Derivatives,
-and the loss a gsvk.Map sum. Moved here from gsvk.fit, whose design
-(docs/FIT.md, docs/LOSS.md) it keeps.
+"""The solver's passes (docs/FIT.md): least squares of one coefficient
+tensor against terms with programmable residuals, on gsvk's core. Each pass
+is a gsvk.Gather or gsvk.Scatter of a program derived with
+gsvk.Derivatives, and the loss a gsvk.Map sum.
 
 A :class:`Term` is a set of sample positions bound to a space on a device,
 with the tpbs evaluated there, per-sample payload and a residual program::
@@ -15,9 +14,9 @@ with the tpbs evaluated there, per-sample payload and a residual program::
     fit.gradient(g)                       # g += d loss / d primal
     fit.hvp(v, hv)                        # hv += J^T W J v
 
-The loss is the sum over terms, samples and residuals of rho(r): 1/2 r^2
-unless the term gives the residual a loss ``rho(r, p, k)`` or ``(rho, W)``
-(gsvk docs/LOSS.md). The gradient is J^T psi with psi = rho'(r) (gsvk.vjp
+The loss is the sum over terms, samples and residuals of w rho(r): rho is
+1/2 r^2 unless the term gives the residual a loss ``rho(r, p, k)`` or
+``(rho, W)``, w the residual's row weight (docs/LOSS.md). The gradient is J^T psi with psi = rho'(r) (gsvk.vjp
 of the loss at r); hvp and diagonal use J^T W J with the loss's weight W
 (default 1). A sample with a NaN fraction in x is masked: it adds nothing,
 and :meth:`Fit.residuals` reads NaN for it.
@@ -48,7 +47,7 @@ import numpy as np
 
 import gsvk
 
-__all__ = ['Fit', 'Term']
+__all__ = ['Fit', 'Term', 'kernels']
 
 _F32 = np.dtype(np.float32)
 
@@ -68,16 +67,25 @@ class Term:
     loss    : each residual's loss. None: 1/2 r^2. A callable ``loss(r, p, k)
               -> rho`` or ``-> (rho, W)`` for every residual, or a list with
               one per residual (None for 1/2 r^2). W >= 0 is the loss's
-              Gauss-Newton weight, by default 1 (gsvk docs/LOSS.md §3).
+              Gauss-Newton weight, by default 1 (docs/LOSS.md §2).
+    weights : each residual's row weight w, multiplying its loss (w rho) and
+              its Gauss-Newton weight (w W): ``('k', name)`` a constant,
+              ``('p', column)`` a payload column, None 1. None: 1 for every
+              residual.
+    kernels : the term's :class:`_Kernels`, built once and shared by every
+              space the term is bound to (None: built for this fit).
     """
 
-    def __init__(self, tpbs, program, x, payload=None, consts=None, loss=None):
+    def __init__(self, tpbs, program, x, payload=None, consts=None, loss=None, weights=None,
+                 kernels=None):
         self.tpbs = [list(t) for t in tpbs]
         self.program = program
         self.x = x
         self.payload = payload
         self.consts = {str(k): float(v) for k, v in (consts or {}).items()}
         self.loss = loss
+        self.weights = weights
+        self.kernels = kernels
 
 
 def _split(v):
@@ -102,30 +110,25 @@ def _w_value(v):
     return 1.0 if w is None else w
 
 
-class _Plan:
-    """A term's programs, tensors and scalars against the fit's primal."""
+class _Kernels:
+    """A term's passes as gsvk kernels, built without a device: the forward
+    gather and the gradient's scatter at once, the hvp's tangent gather and
+    scatter and the diagonal's scatter when first used. They depend on the
+    programs, the weights and the constants' names, not on a space, so one
+    set serves every space the term is bound to.
 
-    def __init__(self, fit: 'Fit', t: int, term: Term):
-        dev, primal = fit.dev, fit.primal
-        what = f'terms[{t}]'
-        C = primal.shape[-1]
-        x = term.x
-        if not isinstance(x, gsvk.Tensor) or x.dtype != gsvk.ENCODED or x.ndim != 2:
-            raise gsvk.InvalidError(f'{what}.x: expected an (n, ndim) gsvk.ENCODED tensor')
-        if x.device is not dev:
-            raise gsvk.DeviceMismatchError(f'{what}.x is not on the primal\'s device')
-        n = x.shape[0]
-        P = 0 if term.payload is None else term.payload.shape[1]
-        self.term, self.n, self.P = term, n, P
-        self.names = tuple(sorted(term.consts))
-        prog = term.program
+    program : fn(E, p, k) -> residuals; loss, weights: as :class:`Term`'s;
+    names   : the constants' names; P: the payload's columns; C: channels."""
+
+    def __init__(self, program, loss, weights, names, P: int, C: int, what: str = 'term'):
+        self.names, self.P, self._C = tuple(names), int(P), int(C)
+        prog = program
         D = self.D = gsvk.Derivatives(prog)
         if not D.jet:
             raise gsvk.InvalidError(f'{what}: the residuals do not depend on any E[j][c]')
         M = self.M = D.n_outputs
         ns = len(D.saved)
         self.n_saved = M + ns
-        loss = term.loss
         if loss is None:
             fs = [None] * M
         elif callable(loss):
@@ -149,24 +152,52 @@ class _Plan:
                 raise gsvk.InvalidError(f'{what}: loss {m} does not depend on r')
             weights_read_r |= w_r
         self.losses = fs
+        ws = [None] * M if weights is None else list(weights)
+        if len(ws) != M:
+            raise gsvk.InvalidError(f'{what}: weights has {len(ws)} entries for {M} residuals')
+        for m, w in enumerate(ws):
+            if w is None:
+                continue
+            if not (isinstance(w, tuple) and len(w) == 2 and w[0] in ('k', 'p')):
+                raise gsvk.InvalidError(f"{what}: weights[{m}] is {w!r}: ('k', name), "
+                                        "('p', column) or None")
+            if w[0] == 'k' and w[1] not in self.names:
+                raise gsvk.InvalidError(f'{what}: weights[{m}] reads k.{w[1]}, not among the '
+                                        f'consts {list(self.names)}')
+            if w[0] == 'p' and not 0 <= int(w[1]) < P:
+                raise gsvk.InvalidError(f'{what}: weights[{m}] reads p[{w[1]}]; the payload has '
+                                        f'{P} columns')
+        self.weights = ws
         # hvp and diagonal read the saved state: saved jet entries, or a W(r).
         self.reads_lin = bool(D.saved) or weights_read_r
         names = self.names
         sv = lambda s: [s[M + i] for i in range(ns)]
 
+        def row_weight(m, p, k):
+            w = ws[m]
+            if w is None:
+                return None
+            return getattr(k, w[1]) if w[0] == 'k' else p[int(w[1])]
+
         def rho(m, r, p, k):
-            if fs[m] is None:
-                return 0.5 * (r * r)
-            return _split(fs[m](r, p, k))[0]
+            v = 0.5 * (r * r) if fs[m] is None else _split(fs[m](r, p, k))[0]
+            w = row_weight(m, p, k)
+            return v if w is None else w * v
 
         def weight(m, r, p, k):
-            if fs[m] is None:
-                return None
-            w = _split(fs[m](r, p, k))[1]
-            if isinstance(w, (int, float)) and not (np.isfinite(w) and w >= 0.0):
-                raise gsvk.InvalidError(f'{what}: loss {m}: W = {w}; a Gauss-Newton weight is '
-                                        'finite and >= 0')
-            return None if (isinstance(w, (int, float)) and w == 1.0) else w
+            """The Gauss-Newton weight: the row weight times the loss's W."""
+            W = None
+            if fs[m] is not None:
+                W = _split(fs[m](r, p, k))[1]
+                if isinstance(W, (int, float)) and not (np.isfinite(W) and W >= 0.0):
+                    raise gsvk.InvalidError(f'{what}: loss {m}: W = {W}; a Gauss-Newton weight '
+                                            'is finite and >= 0')
+                if isinstance(W, (int, float)) and W == 1.0:
+                    W = None
+            w = row_weight(m, p, k)
+            if w is None:
+                return W
+            return w if W is None else w * W
 
         def forward(E, p, k):
             R = list(prog(E, p, k))
@@ -178,7 +209,8 @@ class _Plan:
             seeds = []
             for m in range(M):
                 if fs[m] is None:
-                    seeds.append(s[m])
+                    w = row_weight(m, p, k)
+                    seeds.append(s[m] if w is None else w * s[m])
                 else:
                     _, pb = gsvk.vjp(lambda r, m=m: rho(m, r, p, k), s[m])
                     seeds.append(pb(1.0)[0])
@@ -189,18 +221,10 @@ class _Plan:
             raise gsvk.InvalidError(f'{what}: the program reads p[{self.fwd.in_cols[0] - 1}], the '
                                     f'payload has {P} columns')
         self.bwd = gsvk.Scatter(backward, components=C, k=names)
-        self._weight, self._sv, self._C = weight, sv, C
+        self._weight, self._sv = weight, sv
         self.tan = self.hvp = self.diag = None
-        # Tensors: the saved state, each residual's rho, J v; the payload (a
-        # column of zeros when the term has none) and the scalars.
-        self.S = dev.empty((max(n, 1), self.n_saved))
-        self.rho = dev.empty((max(n, 1), M))
-        self.y = None
-        self.pay = term.payload if term.payload is not None else dev.zeros((max(n, 1), 1))
-        self.K = dev.tensor(np.array([term.consts[nm] for nm in names] or [0.0], np.float32))
-        self.kw = dict(k=self.K, at={nm: i for i, nm in enumerate(names)}) if names else {}
 
-    def hvp_ready(self, dev) -> None:
+    def hvp_ready(self) -> None:
         if self.hvp is not None:
             return
         D, M, sv, weight = self.D, self.M, self._sv, self._weight
@@ -214,7 +238,6 @@ class _Plan:
         self.tan = gsvk.Gather(lambda E, s, p, k: D.jvp(sv(s), E, p, k=k), components=self._C,
                                k=self.names)
         self.hvp = gsvk.Scatter(hvp, components=self._C, k=self.names)
-        self.y = dev.empty((max(self.n, 1), M))
 
     def diag_ready(self) -> None:
         """The diagonal: per sample sqrt(W_m) dr_m/dE_e grouped by (residual,
@@ -248,6 +271,90 @@ class _Plan:
                 i += len(ents)
             return out
         self.diag = gsvk.Scatter(jac, components=C, tap=square, k=self.names)
+
+    def sizes(self) -> dict:
+        """Every pass's kernel, built, and its tape: (instructions,
+        registers)."""
+        self.hvp_ready()
+        self.diag_ready()
+        out = {}
+        for name in ('fwd', 'bwd', 'tan', 'hvp', 'diag'):
+            k = getattr(self, name)
+            tape = k._tape
+            out[name] = (len(tape.instrs), tape.n_reg)
+        return out
+
+
+def kernels(t, n_ch: int) -> _Kernels:
+    """The kernels of a row system's term (rowsolve.Term) on n_ch channels:
+    its weights as rowsolve.system.weight_spec binds them."""
+    from .system import weight_spec
+    extra, consts, weights = weight_spec(t)
+    names = sorted({**t.consts, **consts})
+    return _Kernels(t.residual, list(t.losses), weights, names,
+                    t.payload.shape[1] + extra.shape[1], n_ch, f'term {t.name!r}')
+
+
+class _Plan:
+    """A term's kernels, tensors and scalars against the fit's primal."""
+
+    def __init__(self, fit: 'Fit', t: int, term: Term):
+        dev, primal = fit.dev, fit.primal
+        what = f'terms[{t}]'
+        C = primal.shape[-1]
+        x = term.x
+        if not isinstance(x, gsvk.Tensor) or x.dtype != gsvk.ENCODED or x.ndim != 2:
+            raise gsvk.InvalidError(f'{what}.x: expected an (n, ndim) gsvk.ENCODED tensor')
+        if x.device is not dev:
+            raise gsvk.DeviceMismatchError(f'{what}.x is not on the primal\'s device')
+        n = x.shape[0]
+        P = 0 if term.payload is None else term.payload.shape[1]
+        self.term, self.n, self.P = term, n, P
+        names = self.names = tuple(sorted(term.consts))
+        K = term.kernels
+        if K is None:
+            K = _Kernels(term.program, term.loss, term.weights, names, P, C, what)
+        elif (K.names, K.P, K._C) != (names, P, C):
+            raise gsvk.InvalidError(f'{what}: its kernels were built for constants {K.names}, '
+                                    f'{K.P} payload columns and {K._C} channels')
+        self.kernels = K
+        self.D, self.M, self.n_saved, self.reads_lin = K.D, K.M, K.n_saved, K.reads_lin
+        # Tensors: the saved state, each residual's rho, J v; the payload (a
+        # column of zeros when the term has none) and the scalars.
+        self.S = dev.empty((max(n, 1), self.n_saved))
+        self.rho = dev.empty((max(n, 1), self.M))
+        self.y = None
+        self.pay = term.payload if term.payload is not None else dev.zeros((max(n, 1), 1))
+        self.K = dev.tensor(np.array([term.consts[nm] for nm in names] or [0.0], np.float32))
+        self.kw = dict(k=self.K, at={nm: i for i, nm in enumerate(names)}) if names else {}
+
+    @property
+    def fwd(self):
+        return self.kernels.fwd
+
+    @property
+    def bwd(self):
+        return self.kernels.bwd
+
+    @property
+    def tan(self):
+        return self.kernels.tan
+
+    @property
+    def hvp(self):
+        return self.kernels.hvp
+
+    @property
+    def diag(self):
+        return self.kernels.diag
+
+    def hvp_ready(self, dev) -> None:
+        self.kernels.hvp_ready()
+        if self.y is None:
+            self.y = dev.empty((max(self.n, 1), self.M))
+
+    def diag_ready(self) -> None:
+        self.kernels.diag_ready()
 
     def lin_state(self) -> tuple:
         """What the saved state depends on besides the primal: the

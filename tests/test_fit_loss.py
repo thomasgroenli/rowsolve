@@ -1,6 +1,6 @@
-"""rowsolve.Fit's per-residual losses (gsvk docs/LOSS.md, moved with the
-Fit): psi and rho as the fit traces them, against central differences and
-the wrapped Gaussian's definition; validation; every pass with losses on
+"""The passes' per-residual losses and row weights (docs/LOSS.md): psi and
+rho as the fit traces them, against central differences and the wrapped
+Gaussian's definition; validation; every pass with losses on
 the GPU against the float64 oracle and a dense one. Device under test:
 $GSVK_TEST_DEVICE (default 0)."""
 
@@ -284,6 +284,37 @@ class FitLoss(unittest.TestCase):
                 self.assertLess(rel_err(hv, H @ v), 5e-5)
                 self.assertLess(rel_err(dg, np.diag(H)), 5e-5)
                 self.assertLess(abs(fit.loss() / rho.sum() - 1), 1e-6)
+
+    def test_row_weights(self):
+        """Row weights multiply each residual's loss and its Gauss-Newton
+        weight (w rho, w W): a payload column on some residuals and a
+        constant on the others, plain and lossy, against the oracle with the
+        weight folded into each loss."""
+        from rowsolve.fit import _split
+        for case in ('2d_nonlinear', '3d_ns'):
+            with self.subTest(case=case):
+                c2 = residual_scale(case) ** 2
+                M = gsvk.Derivatives(CASES[case]['program']).n_outputs
+                losses = [cauchy_irls if m % 2 == 0 else None for m in range(M)]
+                term, primal, o, rng = self.make(case, losses, c2=c2, wk=1.7)
+                n = len(o[3])
+                base = np.zeros((n, 0), np.float32) if o[5] is None else o[5]
+                P = base.shape[1]
+                pay = np.column_stack([base, rng.uniform(0.2, 2.0, n)]).astype(np.float32)
+                term.payload = self.dev.tensor(pay)
+                term.weights = [('p', P) if m % 3 == 0 else ('k', 'wk') if m % 3 == 1 else None
+                                for m in range(M)]
+
+                def folded(m):
+                    def f(r, p, k):
+                        w = [p[P], k.wk, 1.0][m % 3]
+                        if losses[m] is None:
+                            return w * (0.5 * (r * r)), w
+                        rho, W = _split(losses[m](r, p, k))
+                        return w * rho, w * (1.0 if W is None else W)
+                    return f
+                fit = Fit(self.dev.tensor(primal), [term])
+                self.check(fit, primal, (*o[:5], pay, o[6]), [folded(m) for m in range(M)], rng)
 
     def test_default_weight_is_the_plain_gauss_newton(self):
         """A W = 1 loss: hvp and diagonal are the plain term's (the

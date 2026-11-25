@@ -1,12 +1,13 @@
-# rowsolve.Fit — least squares with programmable residuals
+# rowsolve.fit — the passes
 
-**Moved from gsvk** with gsvk's core split (gsvk docs/CORE.md, phase 1,
-2026-10-13). The passes are gsvk calls: programs derived with
-`gsvk.Derivatives` and `gsvk.vjp`, run by `gsvk.Gather` and `gsvk.Scatter`,
-the loss a `gsvk.Map` sum. The kernels, the program language and the
-differentiation are gsvk's (gsvk docs/GATHER.md); this document is the
-least-squares layer. `step` and `scaling` (a Jacobi-scaled gradient step
-and its bound) were not ported (gsvk CORE.md decision D).
+The solver's engine: least squares of one coefficient tensor against terms
+with programmable residuals. The passes are gsvk calls: programs derived
+with `gsvk.Derivatives` and `gsvk.vjp`, run by `gsvk.Gather` and
+`gsvk.Scatter`, the loss a `gsvk.Map` sum. The kernels, the program
+language and the differentiation are gsvk's (gsvk docs/GATHER.md). The
+solver (docs/ROWSYSTEM.md §3) binds each row-system term to each stage's
+space as a `rowsolve.fit.Term` and runs these passes; it is internal, not
+the contract.
 
 ## 1. Usage
 
@@ -18,12 +19,12 @@ from rowsolve.fit import Term
 B, Bxx, Byy = ...                         # gsvk.Basis1D: value and second-derivative pieces,
                                           # same table / stride / coef_period / order per dim
 data = Term([[B, B]], lambda E, p, k: [E[0][0] - p[0]],
-                 x_data, payload=y)                          # y: (n, 1) targets
-pde = Term([[Bxx, B], [B, Byy]],                        # tpb 0 = d2/dx2, tpb 1 = d2/dy2
-                lambda E, p, k: [k.w * (E[0][0] + E[1][0] - p[0])],
-                x_col, payload=f, consts={'w': 0.1})         # weight: scale the residual
+            x_data, payload=y)                               # y: (n, 1) targets
+pde = Term([[Bxx, B], [B, Byy]],                             # tpb 0 = d2/dx2, tpb 1 = d2/dy2
+           lambda E, p, k: [E[0][0] + E[1][0] - p[0]],
+           x_col, payload=f, consts={'w': 0.1}, weights=[('k', 'w')])   # w ρ(r)
 
-fit = rowsolve.Fit(primal, [data, pde])
+fit = rowsolve.fit.Fit(primal, [data, pde])
 print(fit.loss())                         # sum of every residual's loss: 1/2 r^2 here (GPU)
 
 fit.gradient(g)                           # g += d loss / d primal, for your own optimiser
@@ -32,7 +33,7 @@ fit.diagonal(d)                           # d += diag(J^T W J) there (Marquardt,
 fit.set_consts(1, w=0.5)                  # constants change without recompiling
 ```
 
-- **`Term(tpbs, program, x, payload=None, consts=None, loss=None)`**
+- **`Term(tpbs, program, x, payload=None, consts=None, loss=None, weights=None, kernels=None)`**
   - `tpbs`: a list of tpbs, each a list of `Basis1D` per primal dim.
   - `x`: `(n, ndim)` `gsvk.ENCODED` positions.
   - `payload`: `(n, P)` float32, rows in `x`'s order.
@@ -43,6 +44,12 @@ fit.set_consts(1, w=0.5)                  # constants change without recompiling
     language. The gradient is Jᵀψ with ψ = ρ'(r), which the tracer derives.
     `hvp` and `diagonal` use JᵀWJ, W the loss's Gauss–Newton
     weight, by default 1.
+  - `weights`: each residual's row weight w, multiplying its loss and its
+    Gauss–Newton weight (docs/LOSS.md §4): `('k', name)` a constant,
+    `('p', column)` a payload column, `None` for 1.
+  - `kernels`: the term's `_Kernels`, built once (device-free) and shared by
+    every space the term is bound to; `kernels(row_system_term, n_ch)`
+    builds them.
 - **`Fit(primal, terms)`** traces every program and builds the gather and
   scatter programs. Each pass is gsvk calls (§3); they return once queued.
   Data errors (shapes, addressing) surface at the first pass, where gsvk
@@ -77,9 +84,6 @@ fit.set_consts(1, w=0.5)                  # constants change without recompiling
   coefficient Σ over samples and residuals of W (∂r/∂c_i)², at the same J as
   `hvp` (and with the same rule for running the forwards). This is the
   diagonal Marquardt damping and a Jacobi preconditioner need.
-- `step` and `scaling` (a Jacobi-scaled gradient step and its row-sum
-  bound D) were removed (docs/CORE.md decision D): a solver steps with
-  `gradient`, `hvp` and `diagonal`.
 - **`tests/oracle.py`** `fit_term` is the float64 oracle of one term.
 
 Sorted positions (by cell, `gsvk.sort_plan`) matter as much as for
@@ -132,12 +136,12 @@ pair; the pairs are then summed the same way. The same residuals give the
 same bits. ρ = ½r² rounds once (the half is exact), so a plain term's loss
 is within about one float32 rounding of the exact sum of its residuals'
 squares; with losses the bound is relative to Σ|ρ| (write ρ with ρ(0) = 0,
-LOSS §5.4).
+docs/LOSS.md §6).
 
-## 5. Design decisions and the experiments behind them (gsvk's fit kernels)
+## 5. Design decisions and the experiments behind them
 
 Measured on an RTX 3090, 1e6 sorted samples. The details and the prototypes
-are in TUNING §9.
+are in gsvk docs/TUNING.md §9.
 
 - **One walk per term and pass, not one per tpb.** Coefficient loads and
   scatters dominate a walk, and weight arithmetic is cheap. An N-tpb
@@ -180,10 +184,10 @@ are in TUNING §9.
   hand-written GLSL, but only while the driver unrolled the loop. With the
   full instruction set it stopped doing so, and a program using `sin` ran
   4x slower interpreted. gsvk now writes each program into the module as
-  straight-line SPIR-V (§3, TUNING §9.2).
+  straight-line SPIR-V (§3, gsvk TUNING §9.2).
 - **The adjoint's per-tap step is tape, not kernel modes.** The gradient,
   scaling and diagonal were three hard-coded combine steps. As per-tap
-  phases they compile to the same code (TUNING §9.2), and the kernel knows
+  phases they compile to the same code (gsvk TUNING §9.2), and the kernel knows
   nothing about derivatives: new products are tracer work. Only an
   operation that is nonlinear in the tap weights and doesn't fit the
   per-tap phase would need the kernel to change.
@@ -194,7 +198,6 @@ are in TUNING §9.
 
 | File | What |
 |---|---|
-| `rowsolve/fit.py` | `Term`, `Fit`: the term's programs, tensors, linearisation, capture hooks |
+| `rowsolve/fit.py` | `Term`, `_Kernels`, `Fit`: the term's programs, tensors, linearisation, capture hooks |
 | `tests/oracle.py` | the float64 oracle of one term |
-| `tests/test_fit.py`, `tests/test_fit_loss.py`, `tests/test_fit_capture.py` | the passes, losses and capture semantics |
-| `bench/bench_fit.py` | the passes against N tuned applies |
+| `tests/test_fit.py`, `tests/test_fit_loss.py`, `tests/test_fit_capture.py` | the passes, losses, weights and capture semantics |

@@ -1,13 +1,18 @@
-"""rowsolve: Gauss–Newton fits of tensor-product splines with a BPX
-preconditioner, as a client of gsvk (DESIGN.md)."""
+"""rowsolve: the solution of a row system on its space, as a client of gsvk
+(docs/ROWSYSTEM.md).
 
-from . import fit, losses
-from .fit import Fit
-from .field import Field
-from .solve import BPX, GaussNewton, Jacobi, Result, solve
-from .term import Term, cell_samples
+    system = rowsolve.RowSystem(space, n_ch, [rowsolve.Term(...), ...])
+    solution = rowsolve.solve(system, device=gsvk.device(1))
+    v = solution(x)
 
-__version__ = '0.1.0'
+A RowSystem states the objective (docs/ROWSYSTEM.md §2); the solver owns how
+it is reached (§3).
+"""
 
-__all__ = ['BPX', 'Field', 'Fit', 'GaussNewton', 'Jacobi', 'Result', 'Term', 'cell_samples',
-           'fit', 'losses', 'solve']
+from . import losses
+from .solve import Solution, Stop, solve
+from .system import RowSystem, Term
+
+__version__ = '0.2.0'
+
+__all__ = ['RowSystem', 'Solution', 'Stop', 'Term', 'losses', 'solve']

@@ -1,323 +1,161 @@
-# Per-residual losses — design
+# Per-residual losses and row weights — design
 
-**Moved from gsvk** with `Fit` (gsvk docs/CORE.md, phase 1, 2026-10-13).
-The semantics (§1–§4) are unchanged. §5 describes how gsvk's tracer ran
-them; in rowsolve the loss is traced in the passes' own programs
-(docs/FIT.md §3): ρ in the forward gather's second output, ψ by `gsvk.vjp`
-of the loss at the saved r in the gradient's scatter, W at the saved r in
-the hvp's and diagonal's.
+**Status: built.** The engine is `rowsolve/fit.py` (`_Kernels`). The losses
+are in `rowsolve/losses.py`. Tests: `tests/test_fit_loss.py` and
+`tests/test_losses.py`.
 
-**Status: first version built** (2026-10-09; decisions in §8): `Term(loss=...)`
-(`gsvk/fit.py`), the loss's graphs and tapes (`gsvk/_trace.py`), ρ columns in
-`kernel_fit_loss`, `reference.fit_term(loss=...)`, `tests/test_loss.py`, FIT.md
-and the README.
+A term's residual program gives M residuals per row. Each residual has a
+loss ρ (½r² by default) and a row weight w, and the objective is
 
-A plain term's loss is ½ Σ r². Clients need other losses per residual:
-- **vkjet's wrapped rows.** An aliased Doppler reading asserts r ≡ 0 (mod m),
-  m = 2·venc. Its loss is the wrapped Gaussian at temperature τ (σ = τm,
-  branches −1, 0, 1).
-  - τ = 0.10 in the in vivo production runs, 0.25 in the phantom's wrapped
-    recipe (vkflow `flow5_vkjet_video.py --venc`).
-  - τ < 0 is the cosine loss.
-  - τ = 0 is a plain residual: `ops.wrap(r, m)`.
-- **Robust data terms** (Huber, Cauchy) and **one-sided penalties**
-  (inequality constraints, which an ALM will need) have the same shape.
+    L = Σ_terms Σ_rows Σ_m  w_m · ρ_m(r_m)
 
-This adds one primitive: a per-residual loss ρ(r) on `gsvk.Term`. gsvk
-derives its derivative. The losses themselves, the wrapped Gaussian
-included, are the client's functions.
+The terms come from the row system (docs/ROWSYSTEM.md §2.3):
+- **Losses:** gsvk.Programs of kinds ('value', 'row'), `(r, p, k) -> ρ` or
+  `(ρ, W)`.
+- **Weights:** one of the shapes (1, 1), (n, 1), (1, M) and (n, M). The
+  solver binds a (1, ·) weight as constants and an (n, ·) weight as payload
+  columns.
 
-## 1. What a client writes
+## 1. Semantics
 
-```python
-from gsvk import ops
-
-def wrapped(r, p, k):                  # period p[1], σ = k.tau·m
-    m = p[1]
-    s2 = ops.max((k.tau * m) ** 2, (1e-3 * m) ** 2)
-    rr = ops.wrap(r, m)                # into [-m/2, m/2]: the centre branch dominates
-    em = ops.exp(-m * (m - 2 * rr) / (2 * s2))      # the -1 and +1 branches,
-    ep = ops.exp(-m * (m + 2 * rr) / (2 * s2))      # relative to the centre
-    c = 2 * ops.exp(-m * m / (2 * s2))
-    return 0.5 * rr * rr - s2 * ops.log1p(em + ep) + s2 * ops.log1p(c)
-
-term = gsvk.Term([tpb], lambda E, p, k: [E[0][2] - p[0]], x,
-                 payload=np.stack([s, m], 1), consts={'tau': 0.1}, loss=wrapped)
-```
-
-This ρ is vkjet's −σ² log Σ_b exp(−u_b²/2σ²) less its value at 0. Its
-Gauss–Newton weight is the default, 1 (§3).
-- **Checked:** ρ traces to 40 forward instructions. On the float64 host
-  tapes it matches vkjet's `wrapped_half_sq` to 1.7e-16·m², and
-  the tracer's derivative matches `soft_unwrap` (vkjet's hand-written ψ) to
-  1.2e-15 (τ = 0.1 and 0.25, 20k rows).
-- **Weights:** fold √w into the residual and the period, as vkjet does.
-- **Annealing τ:** `fit.set_consts(t, tau=...)` needs no new pipeline.
-
-## 2. Semantics
-
-Residual m of a term at a sample is r_m. Its loss is ρ_m, by default ½r².
-- `loss()` is Σ ρ_m(r_m) over terms, samples and residuals.
-- `gradient()` is Jᵀψ, where ψ_m = ρ'_m(r_m) is derived by the tracer.
-- **Products with J:**
-  - `hvp(v)` is JᵀWJ v;
-  - `diagonal()` is diag(JᵀWJ);
-  - `scaling()` bounds the absolute row sums of JᵀWJ.
-
-  Here W_m ≥ 0, per residual and sample, is the loss's Gauss–Newton weight
-  (§3).
-- `residuals()` still reads r.
-- A masked sample adds nothing, as in a plain term, even where ψ(0) ≠ 0.
-- A NaN residual stays NaN in ρ, in ψ, in the loss and in the gradient.
+- **`loss()`** is Σ w ρ(r) over terms, rows and residuals.
+- **`gradient()`** is Jᵀ(w ψ), with ψ = ρ'(r) derived by gsvk's AD (`gsvk.vjp`
+  of w ρ at r).
+- **`hvp(v)`** is Jᵀ(w W)J v, and **`diagonal()`** is diag(Jᵀ(w W)J). W ≥ 0
+  is the loss's Gauss–Newton weight, 1 unless the loss returns `(ρ, W)`.
+- **`residuals()`** reads r in natural units. A row with weight 0 still
+  reports its misfit.
+- **Masking.** A masked row (a NaN position) adds nothing, even where ψ(0) ≠ 0.
+- **NaN.** A NaN residual stays NaN in ρ, ψ, the loss and the gradient.
 
 **The model.** Per residual, each Gauss–Newton step minimises
 
-    ρ(r + Jδ) ≈ ρ(r) + ψ·Jδ + ½ W (Jδ)²
+    w ρ(r + Jδ) ≈ w ρ(r) + w ψ·Jδ + ½ w W (Jδ)²
 
-- **LM:** rowsolve's needs no change. Its predicted reduction ½(μxᵀDx − gᵀx)
-  holds for any such model with g = Jᵀψ and H = JᵀWJ. The gain ratio
-  compares it with the actual decrease of Σρ.
-- **`step(omega)`:** D bounds JᵀWJ. If ρ'' ≤ W, ω ≤ 1 lowers the loss
-  monotonically. The (0, 2) stability range holds only where ρ is quadratic.
+Levenberg–Marquardt's predicted reduction ½(μ xᵀDx − gᵀx) holds for any
+such model, with g = Jᵀ(wψ) and H = Jᵀ(wW)J. The gain ratio compares it
+with the actual decrease of L.
 
-## 3. The Gauss–Newton weight
+## 2. The Gauss–Newton weight
 
-ψ is fixed by ρ, but W is a choice. There are three candidates for the
-default:
+ψ is fixed by ρ, but W is a choice. The default is W = 1:
 
 | W | Exact (W = ρ'') for | Upper bound (ρ'' ≤ W) for | Fails on |
 |---|---|---|---|
-| **1** (vkjet) | ½r² | losses normalised to ½r² at 0: Huber, Cauchy, the wrapped Gaussian, the cosine | a scaled loss (w·½r²), which gets the wrong curvature |
-| **ρ''(0)** | any scaled quadratic | losses whose curvature peaks at 0 (the same family, scaled) | a branch tie at 0 (`where(r > 0, ½r², 0)` gives 0). It also needs second derivatives |
-| **max(ρ'', 0)** (generalised GN) | piecewise quadratics: one-sided penalties | none in general | residuals where W = 0 but ψ ≠ 0: Huber's linear part, Cauchy's tail, a wrapped row near a branch point |
+| **1** | ½r² | losses normalised to ½r² at 0: Huber, Cauchy, the wrapped Gaussian | none of these (a loss scaled inside ρ needs its own W, so scale with w instead) |
+| ρ''(0) | any scaled quadratic | losses whose curvature peaks at 0 | a branch tie at 0 (`where(r > 0, ½r², 0)` gives 0); needs second derivatives |
+| max(ρ'', 0) | piecewise quadratics | none in general | residuals where W = 0 but ψ ≠ 0 (Huber's linear part, Cauchy's tail, a wrapped row near a branch point) |
 
-In the last case the gradient has no curvature behind it, and Marquardt's
-μ·diag(H) adds none either.
-
-**Why an upper bound matters.** Suppose ρ'' ≤ W everywhere and the residual
-is linear. Then the model lies above the loss, so a step lowers the loss by
-at least the model's predicted amount: actual ≥ predicted.
-- **vkjet's "soft EM":** this is that property. Each step is a least-squares
+**An upper bound matters.** If ρ'' ≤ W everywhere and the residual is
+linear, the model lies above the loss. A step then lowers the loss by at
+least its predicted amount.
+- For the wrapped Gaussian this is a soft EM: each step is a least-squares
   solve against a soft-unwrapped target.
-- **Measured:** numerical ρ'' of vkjet's oracle (`eqrow.wrapped_half_sq`,
-  `soft_unwrap`), m = 1:
+- Measured ρ'' of the wrapped Gaussian, m = 1:
 
-| τ | 0.05 | 0.1 | 0.2 | 0.3 | cosine |
-|---|---|---|---|---|---|
-| max ρ'' (at r = 0) | 1.000000 | 1.000000 | 0.999814 | 0.914750 | 1 |
-| min ρ'' (at m/2) | −99 | −24 | −5.25 | −4.02 | −1 |
+| τ | 0.05 | 0.1 | 0.2 | 0.3 |
+|---|---|---|---|---|
+| max ρ'' (at r = 0) | 1.000000 | 1.000000 | 0.999814 | 0.914750 |
+| min ρ'' (at m/2) | −99 | −24 | −5.25 | −4.02 |
 
-**Recommendation:** default W = 1, with an explicit override (return
-`(rho, W)`).
-- It is vkjet's choice, used in production.
-- It is an upper bound for every loss normalised to ½r² at 0.
-- It is never singular: every residual keeps its own J.
-- It needs no second derivatives.
-- **Cost:** a client that scales ρ must pass its W, or weight the residual
-  instead.
+W = 1 is an upper bound for every loss normalised to ½r² at 0. It is
+never singular, and needs no second derivatives. The weight w multiplies
+it, so scaling the loss through w keeps the bound.
 
-## 4. Why a primitive
+## 3. Why the loss is composed with the residual
 
-**τ = 0** is a plain residual: `ops.wrap(r, m)`. Its loss is ½wrap(r)², and
-the derivative of wrap is 1.
-
-**τ > 0 as a residual.** Write r̃ = sign(wrap(r))·√(2ρ), so that ½r̃² = ρ.
-- **The gradient is right:** Jᵀr̃ = ψ·J_r.
-- **The Gauss–Newton weight is not a choice:** it is (dr̃/dr)² = ψ²/2ρ.
-  Measured on gsvk's host tapes (τ = 0.1, m = 1):
+τ = 0 is a plain residual, `ops.wrap(r, m)`, with loss ½wrap(r)². For τ > 0,
+writing the loss as a residual r̃ = sign(wrap(r))·√(2ρ) (so that ½r̃² = ρ)
+gets the gradient right but fixes the Gauss–Newton weight at (dr̃/dr)² =
+ψ²/2ρ:
 
 | r | 0 | 1e-30 … 0.2 | 0.4 | 0.4999 |
 |---|---|---|---|---|
-| dr̃/dr | **0** | 1 | 0.99989 | 0.0049 |
+| dr̃/dr (τ = 0.1, m = 1) | **0** | 1 | 0.99989 | 0.0049 |
 
-- **At r = 0 exactly,** sign(0) = 0 and the residual drops out of `hvp` and
-  `diagonal`. That hits every wrapped row whose reading is exactly 0 at
-  c = 0: static tissue reads 0.
-- **In float32,** 2ρ also underflows below |r| ≈ 1e-19.
+At r = 0 exactly, sign(0) = 0 and the residual drops out of `hvp` and
+`diagonal`, which hits every row whose reading is exactly 0 at c = 0. In
+float32, 2ρ also underflows below |r| ≈ 1e-19. So the engine composes
+w ρ ∘ r, which lets ψ and W be set separately.
 
-gsvk must therefore see the composition ρ ∘ r. Only then can ψ and W be set
-separately.
+## 4. Row weights multiply the loss
+
+The weight multiplies the loss, w ρ(r). It is not folded into the residual
+as √w r (owner, 2026-11-24):
+- **What it keeps.**
+  - Residuals stay in natural units, and loss parameters (a wrapped
+    period, a cut) stay physical.
+  - Programs state only the measurement or the physics.
+  - A residual program's digest doesn't change when the weights do.
+  - w = 0 turns a residual off cleanly, where √0·m would give wrap(r, 0) =
+    NaN.
+- **How it applies.** The engine applies w in each pass: w ρ in the
+  forward's ρ output, w ψ as the backward's seed, w W y in the hvp, and
+  √(w W) J in the diagonal. A plain residual is ½ w r², with seed w r and
+  W = w, and needs no loss program.
+- **Measured** against folding √w into the residual and the period
+  (2026-11-24, finest level, the same coefficients):
+
+| | Same objective (relative difference) | A/B per GN step, end to end | A/B per GN step, from kernel times (A/A) |
+|---|---|---|---|
+| A 2D+t problem (4 terms, 2.3M rows) | loss 2.5e-9, hvp 1.6e-7 | 1.0044 | 1.012 (1.0003) |
+| A 4D problem (3 terms, 8.6M rows) | loss 6.0e-9, hvp 1.2e-7 | 0.9986 | 0.998 (0.9997) |
 
 ## 5. How it runs
 
-### 5.1 Tracing
+Per term (docs/FIT.md §3), from the residual program and the losses:
 
-- **Where:** `loss(r, p, k)` is traced on its own graph, with leaves r,
-  p[i], k.name and literals. One trace serves every residual that shares the
-  callable.
-- **ψ** is the reverse sweep from ρ to r, by the program's own rules
-  (MULZ, gating).
-- **W** is the returned expression, by default the literal 1.
-- **Errors:** ρ must depend on r. k names are checked as the program's.
-
-### 5.2 Tapes
-
-ρ, ψ and W are copied into the existing tapes, with r read from the saved
-state:
-
-| Tape | Plain term | With a loss on residual m |
+| Pass | Plain residual m | With a loss on residual m |
 |---|---|---|
-| forward | saves r, then the jet entries the backward reads | also stores ρ for every residual of the term, after them |
-| backward (`gradient`) | seeds the reverse sweep with r_m | seeds it with ψ_m(r_m) |
+| forward | r_m saved; ρ column ½ w r² | r_m saved; ρ column w ρ(r_m) |
+| backward (`gradient`) | seed w r_m | seed w ψ(r_m) (vjp of w ρ) |
 | tangent (`hvp`, first half) | y = Jv | unchanged |
-| hvp (second half) | seeds with y_m | seeds with W_m(r_m)·y_m |
-| jacobian (`diagonal`) | J_me | √W_m·J_me (the per-tap phase squares it) |
-| scaling | Σ_m \|J_me\| a_m | Σ_m W_m \|J_me\| a_m |
-| loss pass | ½ Σ r² | ½ Σ 2ρ over the ρ columns |
+| hvp (second half) | seed w y_m | seed w W(r_m) y_m |
+| jacobian (`diagonal`) | √w J | √(w W(r_m)) J |
 
-The graph folds products by a literal 1. With W = 1, the tangent, hvp,
-jacobian and scaling tapes are therefore a plain term's, word for word. Such a loss
-costs ψ in the backward and one stored float per residual in the forward.
+- **ψ and W are recomputed** from the saved r in each tape that needs them,
+  not saved. The tapes are straight-line, and a pass costs its traffic,
+  not its arithmetic.
+- **A W that depends on r** reads the saved r. Such a term runs the forward
+  first when the primal has moved, in a capture's replay too.
+- **ρ is stored for every residual,** so the loss pass reads one block of
+  columns. ½r² is 0.5·(r·r): r·r rounds once and the half is exact.
+- **A masked lane** never runs the adjoint's tape, so ψ(0) ≠ 0 cannot leak
+  (`test_masked_samples`).
+- **Limits.** The tape limits (512 instructions, 32 literals, 256 registers)
+  include the loss's and the weight's instructions. `RowSystem.check()`
+  compiles every pass and reports them.
 
-**ρ for every residual.** A term with any loss stores ρ for all its
-residuals, ½r² for its plain ones, so the loss pass reads one block of
-columns (`LOSS_COL0`, `LOSS_RHO`). ½r² is computed as 0.5·(r·r): r·r rounds
-once and the half is exact, so the pass's 2ρ is the plain term's r², bit
-for bit.
+## 6. Precision: write ρ with ρ(0) = 0
 
-**Linearisation.** A linear program's `hvp` and `diagonal` skip the forward
-(J is constant). A W that depends on r reads the saved r, so such a term
-runs the forward first when the primal has moved (`Trace.reads_lin`), in a
-capture's replay too.
+The loss pass sums ρ (float32, rounded once) in double-float. With signed
+ρ, the sum's error is relative to Σ|ρ|, not to the loss, so a constant
+offset in ρ costs digits near convergence. Take the wrapped Gaussian
+written without subtracting its value at 0, where ρ(0) = −σ² log(1 +
+2e^{−m²/2σ²}). Measured on 1M rows near convergence (|wrap r| ~ 0.01 m,
+m ∈ [0.5, 2]), float32 against float64:
 
-### 5.3 Saved state
-
-The saved row is [r (M) | saved jet entries | ρ (M), with a loss].
-- **ψ and W are recomputed** from r in each tape that needs them, not
-  saved. The tapes are straight-line code, and the adjoint's cost is its
-  traffic, not its arithmetic (FIT §6, minimal saved state).
-- **Masking:** the forward writes zeros for a masked sample, but ψ(0) need
-  not be 0 (ρ = ½(r − 1)²). The adjoint never runs the tape on a masked
-  lane (its G stays 0), so that ψ cannot leak; `test_masked_samples` pins
-  it.
-
-### 5.4 Precision
-
-**The loss sum.** The loss pass sums each ρ (float32, rounded once) in
-double-float, as it sums r² now. With signed ρ, the error bound is relative
-to Σ|ρ|, not to the loss. A constant offset in ρ therefore costs digits
-near convergence.
-
-**vkjet's form** has ρ(0) = −σ² log(1 + 2e^{−m²/2σ²}): 0 at τ = 0.1,
-−3e-7 m² at 0.2, −6.9e-4 m² at 0.3. Measured on 1M rows near convergence
-(|wrap r| ~ 0.01 m, m ∈ [0.5, 2]), float32 against float64:
-
-| τ | offset / loss | Error of the sum, vkjet's form | Error of the sum, §1's form (ρ(0) = 0) |
+| τ | offset / loss | Error of the sum, ρ(0) ≠ 0 | Error of the sum, ρ(0) = 0 |
 |---|---|---|---|
 | 0.1 | 0 | 8.6e-10 | 8.3e-10 |
 | 0.2 | 6.0e-3 | 2.7e-8 | 7.3e-9 |
 | 0.3 | 15 | 8.3e-6 | 2.2e-7 |
 
-- **§1's form** agrees with vkjet's oracle, less its value at 0, to
-  7.8e-8·m² per row.
-- **The cosine** has a similar trap: cancellation near 0. In float32 at
-  kr = 1e-3, 1 − cos kr is 4.6% off. Write (1 − cos kr)/k² as
-  2 sin²(kr/2)/k², which keeps ½r²'s digits.
+## 7. The losses
 
-**The branches** are vkjet's three. They are exact while σ ≪ m, but above
-τ ≈ 0.3 they stop being smooth at half a period: vkjet's ψ is 1.1e-5 off
-the derivative of its own ρ at 0.3, and 1.4e-2 off at 0.5. That is a client
-choice, not gsvk's.
+`rowsolve.losses.wrapped(r, m, tau)` is the wrapped Gaussian of an aliased
+reading: r ≡ 0 (mod m) at temperature σ = τm, over the branches −1, 0, 1,
+less its value at 0. It is written with the centre branch factored out, so
+on [−m/2, m/2] the other branches enter through log1p of exponents ≤ 0. σ
+has a floor of 1e-3·m, so τ = 0 is the sawtooth ½wrap(r)² to float32's
+precision. Use τ up to about 0.3: above that, three branches stop being
+smooth at half a period.
 
-## 6. API
+A loss is authored as a Program:
 
+```python
+loss = gsvk.Program(lambda r, p, k: rowsolve.losses.wrapped(r, k.m, k.tau), ('value', 'row'))
 ```
-gsvk.Term(tpbs, program, x, payload=None, consts=None, loss=None)
-```
-- **`loss=None`:** ½r² on every residual, a plain term.
-- **`loss=f`:** f on every residual.
-- **`loss=[f0, None, ...]`:** one entry per residual; `None` means ½r².
-- **`f(r, p, k)`** returns ρ, or `(ρ, W)`.
-  - r is the residual, a traced value.
-  - p and k are the program's.
-  - f is written in the program language, with `gsvk.ops`.
-- **Limits:** the tape limits (512 instructions, 32 literals) include the
-  loss's instructions. §1's wrapped Gaussian is 40 forward instructions;
-  Cauchy with its IRLS weight on all 16 residuals of a 16-channel term
-  takes the scaling tape to 546, over the limit.
 
-A client's loss library lives in the client: the wrapped Gaussian and the
-cosine now, Huber and Cauchy when needed. rowsolve's `Term(loss=...)` passes
-it through.
-
-## 7. Testing and build order
-
-**gsvk tests** (device and host):
-- **Each quantity against references** (dense J from the reference apply,
-  float64 host tapes):
-  - loss = Σρ at the GPU's residuals;
-  - gradient = Jᵀψ;
-  - hvp = JᵀWJ v;
-  - diagonal;
-  - scaling bounds the row sums of JᵀWJ.
-- **W = 1:** the tangent, hvp, jacobian and scaling tapes equal a plain
-  term's, word for word.
-- **An explicit ½r² loss** reproduces the plain term: the loss to rounding,
-  the gradient bit for bit.
-- **Other cases:**
-  - a per-residual list with `None`;
-  - a W that depends on r;
-  - `k.tau` changed by `set_consts` without a new pipeline;
-  - capture and replay.
-- **Masking:** a masked sample under ρ = ½(r − 1)² adds nothing to the loss,
-  gradient, hvp or diagonal.
-- **Errors:** a loss that does not depend on r, or returns the wrong thing,
-  raises.
-
-**rowsolve:**
-- `Term(loss=...)`, passed through.
-- The wrapped Gaussian and the cosine against vkjet's numpy oracle (copied
-  into its tests), to float32 rounding.
-- The phantom with raw wrapped rows (`--venc 0.308 --tau 0.25`, no
-  pre-unwrap): score parity with vkjet, then τ annealing.
-  - **Done (2026-10-09):** rowsolve puts 96.93% of the 12.7M lumen samples
-    on the correct wrap branch, vkjet 96.72%, and matches or beats vkjet's
-    correlations on every component but diastole's shell w (.140 against
-    .154), in about vkjet's time (rowsolve README). τ annealing waits for a
-    schedule hook in rowsolve's solve.
-
-**Measured** with warm clocks (RTX 3090): the CFD phantom's data term, 2M
-rows on the finest field (48, 54, 54, 86, 5), plain and with §1's wrapped
-loss (τ = 0.25) on its residual, A and B interleaved, best of three:
-
-| Pass | plain | wrapped | ratio |
-|---|---|---|---|
-| `gradient` | 98.79 ms | 98.83 ms | 1.000 |
-| `hvp` | 98.87 ms | 98.96 ms | 1.001 |
-| `diagonal` | 84.32 ms | 84.38 ms | 1.001 |
-| `loss`, forward included | 14.46 ms | 14.45 ms | 1.000 |
-| `loss`, reduction only | 0.023 ms | 0.031 ms | 1.31 |
-
-- The forward tape grows from 24 to 56 words and the backward from 16 to
-  53, with no measurable cost: the passes are bound by the walk.
-- The hvp, diagonal and scaling tapes are the plain term's (W = 1).
-- The reduction reads a second column per row: 8 µs.
-
-**Build order:**
-1. The tracer: the loss graph, ψ, W, the tape changes, the host tapes.
-2. The saved layout and the loss pass's ρ column; the `Fit` docstrings and
-   FIT.md.
-3. The gsvk tests; the README.
-4. rowsolve: the pass-through, the losses, the wrapped phantom.
-
-## 8. Decisions
-
-Ruled 2026-10-09: the recommendations, as written.
-1. **Where ρ is given:** `Term(loss=...)`, one callable or a per-residual
-   list (recommended). The alternative is inside the program,
-   `ops.loss(r, f)` per returned residual. That keeps the loss next to its
-   residual, but the program then returns a mix of residuals and losses.
-2. **The default W:** 1, with an explicit `(ρ, W)` override (recommended,
-   §3). The alternatives are ρ''(0) and the clipped generalised GN.
-3. **ρ's normalisation:** documented, not enforced (recommended). ρ(0) = 0
-   keeps the loss's precision, but gsvk cannot check it for every p and k.
-4. **Saved state:** recompute ψ and W from r (recommended). Save them only if
-   the measurement shows the recompute.
-5. **Block losses** ρ(R) over a sample's residual vector: deferred. Examples
-   are a rotation-invariant robust loss on the three momentum residuals, or
-   Ceres's per-block loss. W would become a matrix per sample.
-6. **Per-sample outputs:** `residuals()` keeps reading r. ψ and ρ per sample
-   are not exposed in this version; the ALM gap may want them.
-7. **The loss library** belongs to the client, rowsolve, not to gsvk
-   (recommended). gsvk ships the primitive, and its tests carry a wrapped
-   Gaussian as a case.
+The same function evaluates on numpy arrays. `tests/test_losses.py` checks
+it against a float64 oracle of its value and derivative.
