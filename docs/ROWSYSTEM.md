@@ -1,6 +1,6 @@
 # The row system — design
 
-**Status: gsvk and rowsolve built; cardiacrows next** (§6). Every item was
+**Status: built in all three repos; v1 re-validated on J9HBLGOS** (§5, §6). Every item was
 ruled by the owner on 2026-11-24 and 2026-11-25 (§10). The exceptions are
 the open items in §8.
 
@@ -395,6 +395,34 @@ v1 is checked against the coarse-to-fine fit:
 
 The phantom follows only after that.
 
+**Measured 2026-11-25.**
+- **Settings.** v1 on the polar grid: 49 × 81 × 78 coefficients, cells 30 ms
+  × 1.2 mm × 0.02 rad, 190,616 collocation points (2 per cell on average),
+  the default ladder (4 stages, 100/100/100/400 steps × CG 60) with Jacobi.
+  The scales were chosen to give each family the validated recipe's total
+  weight relative to Doppler: Doppler 1.0, continuity and momentum 0.02876,
+  no-penetration 0.02839; ν 9.09e-5 m²/s. The solve took 73 s.
+- **Results:**
+
+| | Own-branch peak, f17–20 | Branch disagreement vs baseline (high-weight samples, overall / f17–20) | Cavity maxima without data within 2 mm |
+|---|---|---|---|
+| Baseline (coarse to fine, BPX) | 1.011 | — | 11/41 frames, at most 0.60 m/s |
+| **v1** (Doppler, physics, no-penetration) | **1.012** | 0.15% / 0.42% | **41/41 frames, up to 1.58 m/s** |
+| v1 + no-slip (diagnostic) | 1.009 | 0.12% / 0.32% | 28/41, up to 1.17 m/s |
+| v1 + no-slip + censored rows (diagnostic) | 1.008 | 0.12% / 0.31% | 10/41, at most 0.41 m/s |
+
+- **What it shows.**
+  - The jet's magnitude and the wrap branches carry over to the new grid,
+    channels, weights and units.
+  - Without no-slip, the field runs away beyond the imaging sector, near
+    the apex end of the cavity (θ ≈ −0.99, r ≈ 1.5–1.8 cm, where there is
+    no Doppler data). Nearly inviscid flow with free-slip walls leaves
+    rotational motion there unconstrained.
+  - Without censored rows, it also runs away at low-coherence samples inside
+    the sector.
+  - Both diagnostic families are built with v1's machinery (scratch, not in
+    the repos). Whether they rejoin the v1 families is the owner's call.
+
 ## 6. Build order
 
 1. **gsvk** (built, branch `program-data`): Program as data (arrays,
@@ -404,8 +432,8 @@ The phantom follows only after that.
    hash, validation, `check()`), the weighted objective (§2.4),
    `solve(system)` with the stage ladder inside (knot removal, exact
    prolongation, Jacobi), and the solution's queries.
-3. **cardiacrows:** the polar space and its chain rule, the v1 families,
-   `from_boundary`, q and Δμ.
+3. **cardiacrows** (built, branch `rowsystem`): the polar space and its
+   chain rule, the v1 families, `from_boundary`, q and Δμ.
 4. **J9HBLGOS v1** against §5.
 5. **The phantom.**
 
