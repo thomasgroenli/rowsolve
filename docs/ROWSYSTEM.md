@@ -279,6 +279,17 @@ constants, so the hash covers them.
 | Continuity | (L/U) · ∇·v | ½r² |
 | Momentum, each component | (L/U²) · (∂t v + (v·∇)v + ∇p − ν∇²v), with ν physical in m²/s (Re = UL/ν) | ½r² |
 | No-penetration | (n·v − n·v_wall) / U | ½r² |
+| Censored | (b·v) / U, at samples with no reading | stopband: ½·max(\|wrap(r, m)\| − cut·m/2, 0)², m = 2·vNyq/U, `cut` a fraction of vNyq |
+
+**The stopband loss** says only that the aliased velocity along the beam
+lies in the clutter filter's stopband, |wrap(v_r, 2·vNyq)| ≤ cut·vNyq.
+- Its dead zone repeats every 2·vNyq, as the Doppler phase does. A velocity
+  near ±2·vNyq reads as zero and is filtered the same, so it costs nothing.
+- Above vNyq the loss pulls up, toward the next dead zone, not toward zero.
+  The split is at vNyq, the same branch choice the wrapped Doppler loss
+  makes.
+- ρ'' is 0 in a dead zone and 1 outside, so W = 1 bounds it (rowsolve
+  docs/LOSS.md).
 
 Today's box-derived `Lh` goes. It made the physics weight scale with Lh²,
 and made the recipe's ν = 1e-3 a viscosity of ν·Lh m²/s.
@@ -327,6 +338,7 @@ over dt·dr·dθ, not over physical area.
 | Doppler | (var_∞ / var) × p_blood | Δr·Δθ·Δt / (LT): the scan cell; repeated readings at one position share it |
 | Physics | 1 | vol_grid(D) / n / (LT), where vol_grid(D) is the domain's measure in (t, r, θ); the same for every point |
 | No-penetration | 1 | (ds / r)·Δt / T, where ds is the physical boundary length the point stands for. An arc length in (r, θ) isn't defined, because θ has no units, so the physical length is divided by J. |
+| Censored | 1: there is no reading to be precise about | Δr·Δθ·Δt / (LT): the scan cell, as Doppler's |
 
 The Doppler quality:
 - var = (1 − ρ²)/(2Nρ²) with ρ = ρ_s·SNR/(1 + SNR). Here ρ_s is blood's own
@@ -348,12 +360,16 @@ and the boundary's physical area is divided by its J.
 | `add_physics(colloc, continuity=, momentum=, nu=)` | one merged term: continuity and the momentum components for the dimension | (1,M): each equation's scale × the common Δμ |
 | `add_continuity(scale, colloc)`, `add_ns_x/z(scale, colloc)` | one term each, M = 1, for an equation used alone or at its own points | (1,1) |
 | `add_no_penetration(scale, boundary)` | one residual at the boundary points; payload: n and n·v_wall | (n,1) |
+| `add_censored(scale, clip, domain, cut)` | one residual at the censored samples inside the domain (no reading: coherence ≤ the Doppler's threshold, and power below 3 dB over the noise floor); payload: b | (1,1) |
 
 - **Merging only by request.** `add_physics` evaluates the bases once per
   point, and the tracer deduplicates shared subexpressions. Separate calls
   stay separate terms.
-- **Not in v1:** censored rows, no-slip, optical flow, B-mode, tissue and
-  wall image. Itoh rows are gone for good.
+- **The censored cut is a fraction of vNyq** (owner, 2026-11-25): the
+  clutter filter's stopband, required, with no default. 0.27 is the old
+  recipe's value, not a measured one.
+- **Not in v1:** no-slip, optical flow, B-mode, tissue and wall image. Itoh
+  rows are gone for good.
 
 **Collocation.** `from_boundary(domain, n)` takes the flow domain (scattered
 boundary points with velocity and normal: a curve in 2D, a mesh in 3D, over
@@ -378,7 +394,8 @@ v1 changes five things at once from the measured recipe:
 - the channels: Cartesian (v_x, v_z), instead of polar (v_r, v_θ);
 - the weights: quadrature in the grid's measure with unitless rows,
   instead of masses relative to Doppler;
-- the families: censored rows and no-slip are dropped;
+- the families: censored rows and no-slip are dropped (censored rows
+  rejoined afterwards, ruling 19);
 - the viscosity: ν is now physical, instead of ν·Lh.
 
 The baseline on J9HBLGOS (no Itoh, coarse to fine):
@@ -410,6 +427,7 @@ The phantom follows only after that.
 | **v1** (Doppler, physics, no-penetration) | **1.012** | 0.15% / 0.42% | **41/41 frames, up to 1.58 m/s** |
 | v1 + no-slip (diagnostic) | 1.009 | 0.12% / 0.32% | 28/41, up to 1.17 m/s |
 | v1 + no-slip + censored rows (diagnostic) | 1.008 | 0.12% / 0.31% | 10/41, at most 0.41 m/s |
+| v1 + censored rows (`add_censored`, cut 0.27) | 1.011 | 0.15% / 0.42% | 40/41, up to 1.55 m/s |
 
 - **What it shows.**
   - The jet's magnitude and the wrap branches carry over to the new grid,
@@ -420,8 +438,18 @@ The phantom follows only after that.
     rotational motion there unconstrained.
   - Without censored rows, it also runs away at low-coherence samples inside
     the sector.
-  - Both diagnostic families are built with v1's machinery (scratch, not in
-    the repos). Whether they rejoin the v1 families is the owner's call.
+  - Censored rows alone don't hold the region beyond the sector, where
+    there are no samples to censor: 26/41 frames still have their cavity
+    maximum there (θ ≈ −0.98). With no-slip, with or without censored rows,
+    none do.
+  - No censored row ends with the model above vNyq: all 991,872 sit on
+    branch 0, 85.5% in the dead zone and the rest at most 0.92·vNyq.
+  - Censored rows are a v1 family (`add_censored`, 2026-11-25). No-slip
+    stays a diagnostic (scratch, not in the repos); whether it joins is the
+    owner's call.
+  - The censored scale in the run, 0.5968, is the clip's median Doppler
+    quality: each censored row weighs a median Doppler row, as in the
+    diagnostic and the old recipe.
 
 ## 6. Build order
 
@@ -466,8 +494,9 @@ lines in 12 files, in docs, a few modules and one test.
   coefficient set and a transform of the coefficients, so it isn't a basis
   over the solution's coefficients, which every slot must be.
 - **The solver's default budget and stopping rule** (`None`).
-- **v1's values:** U and L (for example 1 m/s and 0.1 m), the scales, ν, τ
-  and n.
+- **v1's values:** U and L (for example 1 m/s and 0.1 m), τ and n. The
+  scales, ν, the time cell and the censored cut are cardiacrows Recipe's
+  defaults since ruling 20.
 - **What the solution reports beyond its queries:** per-term losses by
   name, residuals, save and load.
 - **How cardiacrows chooses the space:** cell sizes per axis, order, and the
@@ -534,3 +563,16 @@ lines in 12 files, in docs, a few modules and one test.
     waits for the in vivo results.
 18. One physics program serves every grid, reading the map's Jacobian (A,
     ∇²ξ) from the payload (2026-11-25).
+19. Censored rows join the v1 families (extends 17). Their cut, the clutter
+    filter's stopband, is a fraction of vNyq, not a velocity (2026-11-25).
+20. cardiacrows Recipe has defaults (2026-11-27): Doppler 1.0, censored
+    0.596784 with cut 0.27, continuity 0.0287592, momentum 0.000287592
+    (a hundredth of continuity), no-penetration 0.028392, ν 3.5e-6 m²/s
+    (blood), 15 ms time cells. At continuity's scale, 2D momentum pulled
+    the fitted speed 11–18% below the readings: a scale-down, not a blur,
+    largest where the Doppler weight is smallest, and not removed by
+    viscosity, out-of-plane slack terms or residuals divided by the local
+    speed. With these defaults the fastest 2% of readings are reproduced
+    at 0.956 and 0.932 on J9ACMCA0 and HFRUS107_img24 (0.890 and 0.821
+    before), with no growth away from the readings. add_censored's cut
+    stays required; only the Recipe supplies one.
