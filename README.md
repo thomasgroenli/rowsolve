@@ -63,6 +63,15 @@ V = solution.grid(gx, gy)                  # (len(gx), len(gy), n_ch) on a tenso
 **Status: v1 built** (docs/ROWSYSTEM.md). A starting fit, a progress
 callback, checkpointing and BPX come later.
 
+## Install
+
+```
+pip install git+https://github.com/thomasgroenli/rowsolve.git
+```
+
+pip installs gsvk from its GitHub repository (`main`; the account needs
+access to it) with gsvk's own dependencies. gsvk needs a Vulkan 1.2 driver.
+
 ## Tests
 
 ```

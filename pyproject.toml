@@ -6,8 +6,12 @@ build-backend = "setuptools.build_meta"
 name = "rowsolve"
 version = "0.2.0"
 description = "The solution of a row system on its spline space, a client of gsvk"
+readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["numpy", "gsvk"]
+dependencies = [
+    "numpy",
+    "gsvk @ git+https://github.com/thomasgroenli/gsvk.git@main",
+]
 
 [tool.setuptools]
 packages = ["rowsolve"]
