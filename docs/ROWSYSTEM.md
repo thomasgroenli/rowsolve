@@ -225,7 +225,6 @@ geometry. v1 needs only the first row, because J9HBLGOS is a sector scan:
   - it has no singularity anywhere in the pyramid, unlike spherical
     coordinates, whose singular axis lies on the centre beam;
   - in 2D it is exactly (r, θ);
-  - its metric isn't orthogonal, so the 3D Laplacian has mixed terms;
   - whether it matches a 3D scanner's beam grid depends on how that scanner
     defines its two steering angles.
 - An earlier ruling chose a gnomonic grid (z, u = x/z). It was replaced on
@@ -241,28 +240,20 @@ kinematic pressure p, all in SI units.
 - The Doppler reading becomes a direction-cosine combination.
 
 **One physics program serves every grid** (owner, 2026-11-25). It reads
-the grid through the map's Jacobian, carried per point in the payload:
-- A = ∂ξ/∂x, the inverse Jacobian (d × d);
-- ∇²ξ, the Laplacian of each grid coordinate (d values).
-
-With ξ the grid coordinates, the program forms:
+the grid through the map's inverse Jacobian A = ∂ξ/∂x (d × d), carried per
+point in the payload. With ξ the grid coordinates, the program forms
 
     ∂ᵢ f = Σₐ Aₐᵢ ∂ₐ f
-    ∇² f = Σₐ,ᵦ Gᵃᵇ ∂ₐᵦ f + Σₐ (∇²ξₐ) ∂ₐ f,      G = A·Aᵀ
 
-So in 2D the physics reads seven slots: the value, ∂t, ∂₁, ∂₂, ∂₁₁, ∂₁₂
-and ∂₂₂. In 3D it reads eleven.
+The physics has first derivatives only (the momentum is inviscid, ruling
+21), so in 2D it reads four slots: the value, ∂t, ∂₁ and ∂₂. In 3D it reads
+five.
 
-| Grid | A (rows ξ, columns x, z) | G | ∇²ξ |
-|---|---|---|---|
-| Polar (r, θ) | [[sin θ, cos θ], [cos θ / r, −sin θ / r]] | diag(1, 1/r²) | (1/r, 0) |
-| Cartesian (x, z) | I | I | 0 |
+| Grid | A (rows ξ, columns x, z) |
+|---|---|
+| Polar (r, θ) | [[sin θ, cos θ], [cos θ / r, −sin θ / r]] |
+| Cartesian (x, z) | I |
 
-- The polar case reproduces ∇² = ∂rr + (1/r)∂r + (1/r²)∂θθ.
-- **The cost of the generality:** on the polar grid, G's off-diagonal
-  entry is 0. It arrives through the payload, not as a literal, so the
-  mixed slot ∂₁₂ is evaluated and multiplied by zero. That's one slot more
-  than a polar-only program (seven instead of six).
 - **Time** isn't mapped: the probe is fixed during a clip, so ∂t at fixed
   ξ is ∂t at fixed x.
 
@@ -277,7 +268,7 @@ constants, so the hash covers them.
 |---|---|---|
 | Doppler | (b·v − s) / U, where b = ±(sin θ, cos θ) is the beam direction, its sign following the clip's Doppler convention | wrapped: period 2·vNyq/U, τ (recipe 0.10) |
 | Continuity | (L/U) · ∇·v | ½r² |
-| Momentum, each component | (L/U²) · (∂t v + (v·∇)v + ∇p − ν∇²v), with ν physical in m²/s (Re = UL/ν) | ½r² |
+| Momentum, each component | (L/U²) · (∂t v + (v·∇)v + ∇p), inviscid (ruling 21) | ½r² |
 | No-penetration | (n·v − n·v_wall) / U | ½r² |
 | Censored | (b·v) / U, at samples with no reading | stopband: ½·max(\|wrap(r, m)\| − cut·m/2, 0)², m = 2·vNyq/U, `cut` a fraction of vNyq |
 
@@ -291,8 +282,7 @@ lies in the clutter filter's stopband, |wrap(v_r, 2·vNyq)| ≤ cut·vNyq.
 - ρ'' is 0 in a dead zone and 1 outside, so W = 1 bounds it (rowsolve
   docs/LOSS.md).
 
-Today's box-derived `Lh` goes. It made the physics weight scale with Lh²,
-and made the recipe's ν = 1e-3 a viscosity of ν·Lh m²/s.
+Today's box-derived `Lh` goes. It made the physics weight scale with Lh².
 
 ### 4.3 Weights: every family is a quadrature
 
@@ -357,7 +347,7 @@ and the boundary's physical area is divided by its J.
 | Call | Term | Weight shape |
 |---|---|---|
 | `add_doppler(scale, colorflow)` | one residual; payload: s and the beam direction b | (n,1) |
-| `add_physics(colloc, continuity=, momentum=, nu=)` | one merged term: continuity and the momentum components for the dimension | (1,M): each equation's scale × the common Δμ |
+| `add_physics(colloc, continuity=, momentum=)` | one merged term: continuity and the momentum components for the dimension | (1,M): each equation's scale × the common Δμ |
 | `add_continuity(scale, colloc)`, `add_ns_x/z(scale, colloc)` | one term each, M = 1, for an equation used alone or at its own points | (1,1) |
 | `add_no_penetration(scale, boundary)` | one residual at the boundary points; payload: n and n·v_wall | (n,1) |
 | `add_censored(scale, clip, domain, cut)` | one residual at the censored samples inside the domain (no reading: coherence ≤ the Doppler's threshold, and power below 3 dB over the noise floor); payload: b | (1,1) |
@@ -495,7 +485,7 @@ lines in 12 files, in docs, a few modules and one test.
   over the solution's coefficients, which every slot must be.
 - **The solver's default budget and stopping rule** (`None`).
 - **v1's values:** U and L (for example 1 m/s and 0.1 m), τ and n. The
-  scales, ν, the time cell and the censored cut are cardiacrows Recipe's
+  scales, the time cell and the censored cut are cardiacrows Recipe's
   defaults since ruling 20.
 - **What the solution reports beyond its queries:** per-term losses by
   name, residuals, save and load.
@@ -561,18 +551,31 @@ lines in 12 files, in docs, a few modules and one test.
     measure for every family (λ = 1/J; 2026-11-25).
 17. The v1 families are Doppler, physics and no-penetration. The phantom
     waits for the in vivo results.
-18. One physics program serves every grid, reading the map's Jacobian (A,
-    ∇²ξ) from the payload (2026-11-25).
+18. One physics program serves every grid, reading the map's inverse
+    Jacobian A from the payload (2026-11-25; ∇²ξ went with the viscous term,
+    ruling 21).
 19. Censored rows join the v1 families (extends 17). Their cut, the clutter
     filter's stopband, is a fraction of vNyq, not a velocity (2026-11-25).
 20. cardiacrows Recipe has defaults (2026-11-27): Doppler 1.0, censored
     0.596784 with cut 0.27, continuity 0.0287592, momentum 0.000287592
-    (a hundredth of continuity), no-penetration 0.028392, ν 3.5e-6 m²/s
-    (blood), 15 ms time cells. At continuity's scale, 2D momentum pulled
-    the fitted speed 11–18% below the readings: a scale-down, not a blur,
+    (a hundredth of continuity), no-penetration 0.028392, blood's
+    viscosity 3.5e-6 m²/s (until ruling 21), 15 ms time cells. At
+    continuity's scale, 2D momentum pulled the fitted speed 11–18% below
+    the readings: a scale-down, not a blur,
     largest where the Doppler weight is smallest, and not removed by
     viscosity, out-of-plane slack terms or residuals divided by the local
     speed. With these defaults the fastest 2% of readings are reproduced
     at 0.956 and 0.932 on J9ACMCA0 and HFRUS107_img24 (0.890 and 0.821
     before), with no growth away from the readings. add_censored's cut
     stays required; only the Recipe supplies one.
+21. The momentum is inviscid, Euler's (owner, 2026-12-08): no viscous term
+    and no viscosity parameter. The walls carry only no-penetration, the
+    inviscid boundary condition (a viscous term needs no-slip), and blood's
+    viscosity is unresolved at the cells' scale (cell Reynolds number about
+    170). On J9HBLGOS at the Recipe's defaults, removing ν∇²v at blood's ν
+    left the fit unchanged (own-branch peak 0.9941 against 0.9940, slope
+    over good readings 0.9729 against 0.9730, the field 2 mm from a good
+    reading at most 1.51 m/s in both) and the relative pressure within 4%
+    of its rms (correlation 0.9992). The viscous term was 8% of convection
+    at the collocation points. It cost little: the physics went from seven
+    slots to four, and the hvp from 7.88 to 7.83 ms.
